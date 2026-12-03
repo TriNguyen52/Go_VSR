@@ -4,7 +4,12 @@ package vsr
 // inject a nonzero nonce never reused for this replica, fence old local callbacks,
 // and deliver the returned effects. Already-sent network packets may still arrive.
 func NewRecovering(id int, nonce uint64) (*Replica, []Effect) {
-	r := New(id)
+	return NewRecoveringReplica(Membership{}, id, nonce)
+}
+
+// NewRecoveringReplica starts an empty member in the given group.
+func NewRecoveringReplica(membership Membership, id int, nonce uint64) (*Replica, []Effect) {
+	r := NewReplica(membership, id)
 	if nonce == 0 {
 		panic("vsr: recovery nonce must be nonzero")
 	}
@@ -16,7 +21,7 @@ func (r *Replica) Recovering() bool { return r.recovering }
 
 func (r *Replica) recoveryRetry() []Effect {
 	var out []Effect
-	for id := 0; id < ReplicaCount; id++ {
+	for id := 0; id < r.membership.Size(); id++ {
 		if id != r.id {
 			out = append(out, Effect{Kind: SendEffect, Message: Message{
 				Kind: Recovery, From: r.id, To: id, Nonce: r.nonce}})
@@ -27,13 +32,13 @@ func (r *Replica) recoveryRetry() []Effect {
 }
 
 func (r *Replica) recoveryStep(m Message) ([]Effect, bool) {
-	member := m.From >= 0 && m.From < ReplicaCount && m.From != r.id
+	member := r.membership.Contains(m.From) && m.From != r.id
 	if m.Kind == Recovery {
 		if !member || m.Nonce == 0 || r.recovering || r.changing {
 			return nil, true
 		}
 		response := Message{Kind: RecoveryResponse, From: r.id, To: m.From, View: r.state.View, Nonce: m.Nonce}
-		if r.id == int(r.state.View%ReplicaCount) {
+		if r.id == r.membership.Primary(r.state.View) {
 			response = r.historyMessage(RecoveryResponse, m.From)
 			response.Nonce = m.Nonce
 		}
@@ -49,7 +54,7 @@ func (r *Replica) recoveryStep(m Message) ([]Effect, bool) {
 	if m.Kind != RecoveryResponse || !member || m.Nonce != r.nonce {
 		return nil, true
 	}
-	if m.From == int(m.View%ReplicaCount) && !validHistory(m) {
+	if m.From == r.membership.Primary(m.View) && !validHistory(m) {
 		return nil, true
 	}
 	old := r.recoveryReports[m.From]
@@ -66,8 +71,8 @@ func (r *Replica) recoveryStep(m Message) ([]Effect, bool) {
 			view = max(view, report.View)
 		}
 	}
-	primary := r.recoveryReports[view%ReplicaCount]
-	if count < 2 || primary == nil || primary.View != view {
+	primary := r.recoveryReports[r.membership.Primary(view)]
+	if count < r.membership.Quorum() || primary == nil || primary.View != view {
 		return nil, true
 	}
 	var out []Effect
@@ -75,6 +80,6 @@ func (r *Replica) recoveryStep(m Message) ([]Effect, bool) {
 	// fresh application, including cached results. Only then allow participation.
 	r.install(*primary, &out)
 	r.recovering = false
-	r.recoveryReports = [ReplicaCount]*Message{}
+	clear(r.recoveryReports)
 	return out, true
 }

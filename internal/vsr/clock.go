@@ -15,17 +15,25 @@ const PrimaryTimeout uint64 = 30
 // Safety does not depend on timing; liveness needs a communicating quorum and
 // delivery/processing delays eventually shorter than the timeout deadline.
 func (r *Replica) AdvanceTime() []Effect {
+	effects, err := r.Tick()
+	if err != nil {
+		panic(err)
+	}
+	return effects
+}
+
+func (r *Replica) advanceTime() []Effect {
 	if r.recovering {
 		return nil
 	}
 	r.elapsed++
-	if !r.changing && r.id == int(r.state.View%ReplicaCount) {
+	if !r.changing && r.id == r.membership.Primary(r.state.View) {
 		if r.elapsed < CommitInterval {
 			return nil
 		}
 		r.elapsed = 0
 		var out []Effect
-		for id := 0; id < ReplicaCount; id++ {
+		for id := 0; id < r.membership.Size(); id++ {
 			if id != r.id {
 				out = append(out, Effect{Kind: SendEffect, Message: Message{
 					Kind: Commit, From: r.id, To: id, View: r.state.View, Commit: r.state.Commit,
@@ -47,4 +55,12 @@ func (r *Replica) AdvanceTime() []Effect {
 	}
 	r.enterView(r.state.View + 1)
 	return r.viewRetry()
+}
+
+// Heartbeats keep an idle view alive, but a backup that has seen a client retry
+// needs evidence that the primary is actually finishing work.
+func (r *Replica) primaryActivity() {
+	if r.pendingClient == 0 || (r.state.Commit > 0 && r.log[r.state.Commit-1].requestID >= r.pendingClient) {
+		r.elapsed = 0
+	}
 }

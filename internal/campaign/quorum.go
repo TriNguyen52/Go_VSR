@@ -3,8 +3,10 @@ package campaign
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"go-vsr/internal/sim"
+	"go-vsr/internal/vsr"
 )
 
 type PermanentFault string
@@ -23,21 +25,43 @@ const (
 var ErrQuorumUnavailable = errors.New("quorum case ineligible")
 
 type QuorumConfig struct {
-	Pair                                [2]int
+	Healthy                             []int
 	Fault                               PermanentFault
 	Observe, RequestLimit, CatchUpLimit sim.Time
 	Probe                               bool `json:",omitempty"`
 }
 
-func DefaultQuorum(pair [2]int, fault PermanentFault) QuorumConfig {
-	return QuorumConfig{Pair: pair, Fault: fault, Observe: 500, RequestLimit: 200, CatchUpLimit: 200}
+func DefaultQuorum(healthy []int, fault PermanentFault) QuorumConfig {
+	return QuorumConfig{Healthy: healthy, Fault: fault, Observe: 500, RequestLimit: 200, CatchUpLimit: 200}
 }
 
-// StallProbe reproduces the send-only fault or runs its fault-free control.
+// QuorumMatrix exercises each possible healthy quorum with each permanent fault.
+func QuorumMatrix(membership vsr.Membership) []QuorumConfig {
+	var cases []QuorumConfig
+	healthy := make([]int, membership.Quorum())
+	var enumerate func(index, next int)
+	enumerate = func(index, next int) {
+		if index == len(healthy) {
+			ids := slices.Clone(healthy)
+			for _, fault := range []PermanentFault{Stopped, Isolated, SendOnly, ReceiveOnly} {
+				cases = append(cases, DefaultQuorum(ids, fault))
+			}
+			return
+		}
+		for id := next; id <= membership.Size()-(len(healthy)-index); id++ {
+			healthy[index] = id
+			enumerate(index+1, id+1)
+		}
+	}
+	enumerate(0, 0)
+	return cases
+}
+
+// StallProbe exercises the send-only regression or its fault-free control.
 func StallProbe(seed uint64, baseline bool) Config {
 	config := Default(seed)
 	config.FaultUntil = 0
-	quorum := DefaultQuorum([2]int{0, 1}, SendOnly)
+	quorum := DefaultQuorum([]int{0, 1}, SendOnly)
 	quorum.Probe, quorum.RequestLimit = true, 70
 	if baseline {
 		quorum.Fault = noFault
@@ -46,9 +70,14 @@ func StallProbe(seed uint64, baseline bool) Config {
 	return config
 }
 
-func (q QuorumConfig) validate(config Config) error {
-	if q.Pair[0] < 0 || q.Pair[0] >= q.Pair[1] || q.Pair[1] >= 3 {
-		return fmt.Errorf("invalid healthy pair %v", q.Pair)
+func (q QuorumConfig) validate(config Config, membership vsr.Membership) error {
+	if len(q.Healthy) != membership.Quorum() {
+		return fmt.Errorf("expected %d healthy replicas, got %v", membership.Quorum(), q.Healthy)
+	}
+	for i, id := range q.Healthy {
+		if !membership.Contains(id) || (i > 0 && id <= q.Healthy[i-1]) {
+			return fmt.Errorf("invalid healthy replica IDs %v", q.Healthy)
+		}
 	}
 	switch q.Fault {
 	case Stopped, Isolated, SendOnly, ReceiveOnly:
@@ -74,7 +103,7 @@ type QuorumResult struct {
 	StartedAtTransition, CompletedAtTransition int
 	FreshCompleted, PendingRequest             int
 	FirstFreshReply, LongestWait               sim.Time
-	ViewsAtTransition                          [3]uint64
+	ViewsAtTransition                          []uint64
 }
 
 func (h *host) freezeQuorum() {
@@ -85,45 +114,39 @@ func (h *host) freezeQuorum() {
 	q.ObservationEnd = q.Transition + config.Observe
 	q.StartedAtTransition = h.started
 	q.CompletedAtTransition = h.completed
+	q.ViewsAtTransition = make([]uint64, len(h.replicas))
+	var outside []int
 	for id, replica := range h.replicas {
 		q.ViewsAtTransition[id] = replica.State().View
-	}
-	outside := 3 - config.Pair[0] - config.Pair[1]
-	for _, id := range config.Pair {
-		if h.stopped[id] || h.replicas[id].Recovering() {
-			h.err = fmt.Errorf("%w: healthy replica %d is stopped or recovering", ErrQuorumUnavailable, id)
-			return
+		if slices.Contains(config.Healthy, id) {
+			if h.stopped[id] || replica.Recovering() {
+				h.err = fmt.Errorf("%w: healthy replica %d is stopped or recovering", ErrQuorumUnavailable, id)
+				return
+			}
+		} else {
+			if h.stopped[id] && config.Fault != Stopped {
+				h.err = fmt.Errorf("%w: replica %d is already stopped and cannot exercise %s", ErrQuorumUnavailable, id, config.Fault)
+				return
+			}
+			outside = append(outside, id)
 		}
 	}
-	if h.stopped[outside] && config.Fault != Stopped {
-		h.err = fmt.Errorf("%w: replica %d is already stopped and cannot exercise %s", ErrQuorumUnavailable, outside, config.Fault)
-		return
-	}
-	switch config.Fault {
-	case Stopped:
-		if !h.stopped[outside] {
-			h.stop(outside)
+	h.clearLinks()
+	for _, id := range outside {
+		if config.Fault == Stopped && !h.stopped[id] {
+			h.stop(id)
 		}
-		h.blockReplica(outside, true, true)
-	case Isolated:
-		h.blockReplica(outside, true, true)
-	case SendOnly:
-		h.blockReplica(outside, true, false)
-	case ReceiveOnly:
-		h.blockReplica(outside, false, true)
-	case noFault:
-		h.blockReplica(outside, false, false)
+		h.blockReplica(id, config.Fault != ReceiveOnly && config.Fault != noFault, config.Fault != SendOnly && config.Fault != noFault)
 	}
 	q.Eligible = true
 	h.j.observe("quorum", q.Transition, struct {
-		Pair           [2]int
-		Outside        int
-		Fault          PermanentFault
-		Blocked        [4][4]bool
-		Stopped        [3]bool
-		ObservationEnd sim.Time
-		Views          [3]uint64
-	}{config.Pair, outside, config.Fault, h.blocked, h.stopped, q.ObservationEnd, q.ViewsAtTransition})
+		Healthy, Outside []int
+		Fault            PermanentFault
+		Blocked          [][]bool
+		Stopped          []bool
+		ObservationEnd   sim.Time
+		Views            []uint64
+	}{config.Healthy, outside, config.Fault, h.blocked, h.stopped, q.ObservationEnd, q.ViewsAtTransition})
 }
 
 func (h *host) quorumWait() sim.Time {
@@ -145,8 +168,13 @@ func (h *host) checkQuorumProgress() bool {
 	if now < q.ObservationEnd {
 		return false
 	}
-	left, right := h.replicas[config.Pair[0]].State(), h.replicas[config.Pair[1]].State()
-	if !h.client.Pending() && left.Applied >= uint64(h.completed) && right.Applied >= uint64(h.completed) {
+	applied := make([]uint64, len(config.Healthy))
+	caughtUp := true
+	for index, id := range config.Healthy {
+		applied[index] = h.replicas[id].State().Applied
+		caughtUp = caughtUp && applied[index] >= uint64(h.completed)
+	}
+	if !h.client.Pending() && caughtUp {
 		if h.completed > q.StartedAtTransition {
 			return true
 		}
@@ -154,7 +182,7 @@ func (h *host) checkQuorumProgress() bool {
 		return false
 	}
 	if now-q.ObservationEnd >= config.CatchUpLimit {
-		h.err = fmt.Errorf("catch-up deadline: completed=%d applied=[%d %d] pending=%t", h.completed, left.Applied, right.Applied, h.client.Pending())
+		h.err = fmt.Errorf("catch-up deadline: completed=%d applied=%v pending=%t", h.completed, applied, h.client.Pending())
 	}
 	return false
 }

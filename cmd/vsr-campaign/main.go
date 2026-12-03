@@ -13,10 +13,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 
 	"go-vsr/internal/campaign"
 	"go-vsr/internal/sim"
+	"go-vsr/internal/vsr"
 )
 
 func main() {
@@ -78,16 +80,18 @@ func buildIdentity() (campaign.Build, error) {
 func run() error {
 	seed := flag.Uint64("seed", 1, "first master seed (four independent streams are derived)")
 	count := flag.Int("seeds", 1, "number of consecutive seeds")
+	replicas := flag.Int("replicas", vsr.ReplicaCount, "number of replicas in the fixed group (odd, at least three)")
+	durable := flag.Bool("durable", false, "use a separate synced disk log for each replica and reopen it on restart")
 	ops := flag.Int("operations", 20, "logical operations per seed in full-heal mode, or during the quorum fault prefix")
 	faultUntil := flag.Int64("fault-until", 200, "virtual time when the random fault phase ends")
 	maxTime := flag.Int64("max-time", 5000, "total virtual-time limit per seed")
 	maxEvents := flag.Int("max-events", 100000, "total dequeued-event limit per seed")
-	quorum := flag.String("quorum", "", "healthy pair (0,1; 0,2; 1,2) or matrix for all pairs and faults")
-	permanent := flag.String("permanent-fault", "", "fault outside a named pair: stopped (default), isolated, send-only, receive-only")
+	quorum := flag.String("quorum", "", "comma-separated healthy replica IDs or matrix for all quorum and fault combinations")
+	permanent := flag.String("permanent-fault", "", "fault outside a named quorum: stopped (default), isolated, send-only, receive-only")
 	observe := flag.Int64("observe", 500, "quorum observation window in virtual ticks")
 	requestLimit := flag.Int64("request-limit", 200, "maximum request wait in quorum mode in virtual ticks")
-	catchUp := flag.Int64("catch-up-limit", 200, "virtual ticks allowed for the healthy pair to catch up after observation")
-	probe := flag.String("probe", "", "fixed send-only stall reproduction: stall or baseline")
+	catchUp := flag.Int64("catch-up-limit", 200, "virtual ticks allowed for the healthy quorum to catch up after observation")
+	probe := flag.String("probe", "", "three-replica send-only regression: stall or baseline")
 	out := flag.String("out", "campaign-traces", "directory for success and failure JSON journals")
 	replay := flag.String("replay", "", "replay one journal with this exact executable")
 	flag.Parse()
@@ -127,7 +131,14 @@ func run() error {
 	if *probe != "" && (*quorum != "" || *permanent != "" || (*probe != "stall" && *probe != "baseline")) {
 		return fmt.Errorf("use -probe stall or -probe baseline by itself")
 	}
-	cases, err := quorumCases(*quorum, *permanent)
+	membership, err := vsr.NewMembership(*replicas)
+	if err != nil {
+		return err
+	}
+	if *probe != "" && *replicas != vsr.ReplicaCount {
+		return fmt.Errorf("the fixed probe requires three replicas")
+	}
+	cases, err := quorumCases(membership, *quorum, *permanent)
 	if err != nil {
 		return err
 	}
@@ -139,6 +150,7 @@ func run() error {
 		current := *seed + uint64(n)
 		for _, scenario := range cases {
 			config := campaign.Default(current)
+			config.Replicas = *replicas
 			config.Operations, config.FaultUntil = *ops, sim.Time(*faultUntil)
 			name := fmt.Sprintf("seed-%d", current)
 			if *probe != "" {
@@ -147,7 +159,14 @@ func run() error {
 			} else if *quorum != "" {
 				scenario.Observe, scenario.RequestLimit, scenario.CatchUpLimit = sim.Time(*observe), sim.Time(*requestLimit), sim.Time(*catchUp)
 				config.Quorum = &scenario
-				name += fmt.Sprintf("-pair-%d%d-%s", scenario.Pair[0], scenario.Pair[1], scenario.Fault)
+				name += fmt.Sprintf("%s-%s", quorumName(scenario.Healthy), scenario.Fault)
+			}
+			config.Durable = *durable
+			if *replicas != vsr.ReplicaCount {
+				name += fmt.Sprintf("-replicas-%d", *replicas)
+			}
+			if *durable {
+				name += "-durable"
 			}
 			config.MaxTime, config.MaxEvents = sim.Time(*maxTime), *maxEvents
 			trace, runErr := campaign.Run(config, build)
@@ -191,36 +210,44 @@ func run() error {
 	return nil
 }
 
-func quorumCases(pair, fault string) ([]campaign.QuorumConfig, error) {
-	pairs := [][2]int{{0, 1}, {0, 2}, {1, 2}}
-	faults := []campaign.PermanentFault{campaign.Stopped, campaign.Isolated, campaign.SendOnly, campaign.ReceiveOnly}
-	switch pair {
+func quorumName(ids []int) string {
+	if len(ids) == 2 {
+		return fmt.Sprintf("-pair-%d%d", ids[0], ids[1])
+	}
+	var name strings.Builder
+	name.WriteString("-quorum")
+	for _, id := range ids {
+		fmt.Fprintf(&name, "-%d", id)
+	}
+	return name.String()
+}
+
+func quorumCases(membership vsr.Membership, healthy, fault string) ([]campaign.QuorumConfig, error) {
+	switch healthy {
 	case "":
 		if fault != "" {
-			return nil, fmt.Errorf("-permanent-fault requires a named healthy pair")
+			return nil, fmt.Errorf("-permanent-fault requires a named healthy quorum")
 		}
 		return []campaign.QuorumConfig{{}}, nil
 	case "matrix":
 		if fault != "" {
 			return nil, fmt.Errorf("matrix runs all permanent faults")
 		}
-	case "0,1", "0,2", "1,2":
-		i := map[string]int{"0,1": 0, "0,2": 1, "1,2": 2}[pair]
-		pairs = pairs[i : i+1]
+		return campaign.QuorumMatrix(membership), nil
+	default:
+		var ids []int
+		for _, value := range strings.Split(healthy, ",") {
+			id, err := strconv.Atoi(value)
+			if err != nil {
+				return nil, fmt.Errorf("invalid replica ID %q", value)
+			}
+			ids = append(ids, id)
+		}
 		if fault == "" {
 			fault = string(campaign.Stopped)
 		}
-		faults = []campaign.PermanentFault{campaign.PermanentFault(fault)}
-	default:
-		return nil, fmt.Errorf("unknown healthy pair %q", pair)
+		return []campaign.QuorumConfig{campaign.DefaultQuorum(ids, campaign.PermanentFault(fault))}, nil
 	}
-	var cases []campaign.QuorumConfig
-	for _, pair := range pairs {
-		for _, fault := range faults {
-			cases = append(cases, campaign.DefaultQuorum(pair, fault))
-		}
-	}
-	return cases, nil
 }
 
 func writeTrace(path string, trace *campaign.Trace) error {

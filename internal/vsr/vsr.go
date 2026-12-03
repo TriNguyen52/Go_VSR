@@ -1,5 +1,5 @@
 // Package vsr implements normal VSR request processing of Viewstamped Replication Revisited.
-// It supports three replicas, one client, retries, catch-up, and automatic view changes.
+// It supports fixed replica groups, one client, retries, catch-up, and automatic view changes.
 package vsr
 
 import (
@@ -7,12 +7,6 @@ import (
 
 	"go-vsr/internal/kv"
 )
-
-// ReplicaCount is the number of replicas, with IDs 0, 1, and 2.
-const ReplicaCount = 3
-
-// ClientEndpoint is the ID of the single client, separate from the replica IDs.
-const ClientEndpoint = 3
 
 // Kind identifies a protocol message.
 type Kind string
@@ -31,6 +25,8 @@ const (
 	Suspect          Kind = "SUSPECT"        // Local input naming a strictly newer view.
 	ViewRetry        Kind = "VIEW_RETRY"
 	StartViewChange  Kind = "START_VIEW_CHANGE"
+	ViewChallenge    Kind = "VIEW_CHALLENGE"
+	ViewConfirmation Kind = "VIEW_CONFIRMATION"
 	DoViewChange     Kind = "DO_VIEW_CHANGE"
 	StartView        Kind = "START_VIEW"
 	Recovery         Kind = "RECOVERY"
@@ -53,7 +49,7 @@ type Message struct {
 	View, Op, Commit uint64
 	Command          kv.Command
 	Result           kv.Result
-	RequestID        uint64     // Client identity is From for REQUEST, otherwise ClientEndpoint.
+	RequestID        uint64     // Client request identity.
 	TransferID       uint64     // Separate from client request IDs; scoped to requester and view.
 	Entries          []LogEntry // Full history for transfer and view-change messages.
 }
@@ -117,21 +113,24 @@ type Effect struct {
 
 // Replica stores one member's log, application state, and progress.
 type Replica struct {
+	membership         Membership
+	disk               *diskLog
 	recovering         bool
 	nonce              uint64
-	recoveryReports    [ReplicaCount]*Message
+	recoveryReports    []*Message
+	pendingClient      uint64 // Latest request seen directly from the client.
 	elapsed            uint64 // Logical time units since primary activity or view entry.
 	changing           bool
 	lastNormalView     uint64
-	starts             [ReplicaCount]bool
-	reports            [ReplicaCount]*Message
+	starts             []bool
+	reports            []*Message
 	report             *Message // Frozen report for retries in this view.
 	id                 int
 	state              Counters
 	log                []entry
 	store              kv.Store
 	records            map[uint64]uint64 // Request ID -> log position; retained for bounded runs.
-	acks               [ReplicaCount]bool
+	acks               []bool
 	transferSequence   uint64
 	transferID         uint64 // Zero means no catch-up is pending.
 	wantOp, wantCommit uint64
@@ -143,13 +142,18 @@ type entry struct {
 	result    kv.Result
 }
 
-// New creates an empty replica in view 0.
-// It panics unless id is 0, 1, or 2. Replica 0 starts as the primary.
-func New(id int) *Replica {
-	if id < 0 || id >= ReplicaCount {
-		panic(fmt.Sprintf("vsr: invalid replica ID %d (want 0..%d)", id, ReplicaCount-1))
+// New creates an empty replica in the default group.
+func New(id int) *Replica { return NewReplica(Membership{}, id) }
+
+// NewReplica creates an empty replica in view zero of the given group.
+func NewReplica(membership Membership, id int) *Replica {
+	if !membership.Contains(id) {
+		panic(fmt.Sprintf("vsr: invalid replica ID %d (group size %d)", id, membership.Size()))
 	}
-	return &Replica{id: id, records: make(map[uint64]uint64)}
+	size := membership.Size()
+	return &Replica{membership: membership, id: id, records: make(map[uint64]uint64),
+		starts: make([]bool, size), acks: make([]bool, size),
+		reports: make([]*Message, size), recoveryReports: make([]*Message, size)}
 }
 
 // State returns a copy of the replica's progress counters.
@@ -162,6 +166,21 @@ func (r *Replica) Log() []kv.Command {
 		commands[i] = e.command
 	}
 	return commands
+}
+
+func (r *Replica) historySuffix(prefix uint64) []LogEntry {
+	var entries []LogEntry
+	for _, e := range r.log[prefix:] {
+		entries = append(entries, LogEntry{e.requestID, e.command})
+	}
+	return entries
+}
+
+func (r *Replica) rebuildRecords() {
+	clear(r.records)
+	for i, e := range r.log {
+		r.records[e.requestID] = uint64(i + 1)
+	}
 }
 
 // Acknowledgments returns the distinct backup count for the latest proposal.
@@ -179,9 +198,17 @@ func (r *Replica) Acknowledgments() int {
 // It includes commands executed through the Applied position.
 func (r *Replica) Snapshot() []kv.Entry { return r.store.Snapshot() }
 
-// Step handles one incoming message and returns messages and reports to process.
-// It does not access the network or clock itself.
+// Step handles one message. Adapters that use a disk log should call Process
+// to handle storage errors instead of panicking.
 func (r *Replica) Step(m Message) []Effect {
+	effects, err := r.Process(m)
+	if err != nil {
+		panic(err)
+	}
+	return effects
+}
+
+func (r *Replica) step(m Message) []Effect {
 	if m.To != r.id {
 		return nil
 	}
@@ -194,14 +221,14 @@ func (r *Replica) Step(m Message) []Effect {
 	if r.changing || (m.Kind != Request && m.View != r.state.View) {
 		return nil
 	}
-	primary := int(r.state.View % ReplicaCount)
+	primary := r.membership.Primary(r.state.View)
 	var effects []Effect
 	send := func(m Message) {
 		m.From, m.View = r.id, r.state.View
 		effects = append(effects, Effect{Kind: SendEffect, Message: m})
 	}
 	broadcast := func(m Message) {
-		for id := 0; id < ReplicaCount; id++ {
+		for id := 0; id < r.membership.Size(); id++ {
 			if id != r.id {
 				m.To = id
 				send(m)
@@ -219,7 +246,11 @@ func (r *Replica) Step(m Message) []Effect {
 	case FetchState, StateTransfer, TransferRetry:
 		return r.transfer(m)
 	case Request:
-		if r.id != primary || m.From != ClientEndpoint || m.RequestID == 0 {
+		if m.From != r.membership.Client() || m.RequestID == 0 {
+			return nil
+		}
+		if r.id != primary {
+			r.pendingClient = max(r.pendingClient, m.RequestID)
 			return nil
 		}
 		if op, ok := r.records[m.RequestID]; ok {
@@ -239,7 +270,7 @@ func (r *Replica) Step(m Message) []Effect {
 		r.log = append(r.log, entry{command: m.Command, requestID: m.RequestID})
 		r.state.Op++
 		r.records[m.RequestID] = r.state.Op
-		r.acks = [ReplicaCount]bool{}
+		clear(r.acks)
 		prepare()
 		arm()
 	case Retry:
@@ -253,7 +284,7 @@ func (r *Replica) Step(m Message) []Effect {
 			return nil
 		}
 		if m.Op > r.state.Op+1 {
-			r.elapsed = 0
+			r.primaryActivity()
 			return r.fetch(m.Op, m.Commit)
 		}
 		if m.Op <= r.state.Op {
@@ -272,33 +303,35 @@ func (r *Replica) Step(m Message) []Effect {
 			r.state.Op++
 			r.records[m.RequestID] = m.Op
 		}
-		r.elapsed = 0
 		r.advance(m.Commit, &effects)
+		r.primaryActivity()
 		send(Message{Kind: PrepareOK, To: primary, Op: m.Op})
 		r.finishTransfer(&effects)
 	case PrepareOK:
-		if r.id != primary || m.From < 0 || m.From >= ReplicaCount || m.From == primary ||
+		if r.id != primary || !r.membership.Contains(m.From) || m.From == primary ||
 			m.Op != r.state.Op || m.Op <= r.state.Commit {
 			return nil
 		}
 		r.acks[m.From] = true
-		// The primary already has the command. One backup acknowledgment
-		// gives us the two replicas needed for a quorum.
+		if 1+r.Acknowledgments() < r.membership.Quorum() {
+			return nil
+		}
 		result := r.advance(m.Op, &effects)
 		// Tell backups about the commit immediately instead of waiting
 		// for the next prepare or a periodic COMMIT.
 		broadcast(Message{Kind: Commit, Commit: r.state.Commit})
-		send(Message{Kind: Reply, To: ClientEndpoint, RequestID: r.log[m.Op-1].requestID, Op: m.Op, Commit: r.state.Commit, Result: result})
+		send(Message{Kind: Reply, To: r.membership.Client(), RequestID: r.log[m.Op-1].requestID, Op: m.Op, Commit: r.state.Commit, Result: result})
 		effects = append(effects, Effect{Kind: CancelEffect})
 	case Commit:
 		if r.id == primary || m.From != primary {
 			return nil
 		}
-		r.elapsed = 0
 		if m.Commit > r.state.Op {
+			r.primaryActivity()
 			return r.fetch(m.Commit, m.Commit)
 		}
 		r.advance(m.Commit, &effects)
+		r.primaryActivity()
 		r.finishTransfer(&effects)
 	}
 	return effects

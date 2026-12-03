@@ -81,7 +81,7 @@ func viewScenario(t *testing.T, lose vsr.Kind, committed bool) *retryCluster {
 
 func TestViewChangeLosses(t *testing.T) {
 	for _, committed := range []bool{false, true} {
-		for _, kind := range []vsr.Kind{vsr.StartViewChange, vsr.DoViewChange, vsr.StartView} {
+		for _, kind := range []vsr.Kind{vsr.StartViewChange, vsr.ViewChallenge, vsr.ViewConfirmation, vsr.DoViewChange, vsr.StartView} {
 			t.Run(fmt.Sprintf("%v/%s", committed, kind), func(t *testing.T) { viewScenario(t, kind, committed) })
 		}
 	}

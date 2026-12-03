@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,16 +19,17 @@ func TestStallProbeAndReplay(t *testing.T) {
 		t.Fatalf("baseline did not sustain progress: %+v, %v", baseline.Result, err)
 	}
 	trace, err := Run(StallProbe(1, false), testBuild)
-	if err == nil || !strings.Contains(err.Error(), "liveness deadline") || trace.Result.Complete ||
-		trace.Result.Time != 170 || trace.Result.Quorum.PendingRequest != 1 || trace.Result.Quorum.LongestWait != 70 {
-		t.Fatalf("stall was not detected at the deadline: %+v, %v", trace.Result, err)
+	if err != nil || !trace.Result.Complete || trace.Result.Quorum.PendingRequest != 0 ||
+		trace.Result.Quorum.FirstFreshReply > 105 || trace.Result.Quorum.FreshCompleted < 2 {
+		t.Fatalf("send-only replica stalled a healthy quorum: %+v, %v", trace.Result, err)
 	}
-	if trace.Result.States[0].View != 2 || trace.Result.States[1].View != 2 {
-		t.Fatalf("healthy pair was not waiting in view 2: %v", trace.Result.States)
+	if trace.Result.States[0].View != 0 || trace.Result.States[1].View != 0 ||
+		trace.Result.States[2].View == 0 {
+		t.Fatalf("healthy pair followed an unreachable replica into a new view: %v", trace.Result.States)
 	}
 	replayed, replayErr := Replay(trace, testBuild)
-	if replayErr == nil || replayErr.Error() != err.Error() || !reflect.DeepEqual(replayed, trace) {
-		t.Fatalf("stall did not replay: %v", replayErr)
+	if replayErr != nil || !reflect.DeepEqual(replayed, trace) {
+		t.Fatalf("send-only regression did not replay: %v", replayErr)
 	}
 	for i := range trace.Entries {
 		if trace.Entries[i].Kind == "quorum" {
@@ -43,23 +45,25 @@ func TestStallProbeAndReplay(t *testing.T) {
 }
 
 func TestQuorumFaultMatrix(t *testing.T) {
-	for _, pair := range [][2]int{{0, 1}, {0, 2}, {1, 2}} {
-		for _, fault := range []PermanentFault{Stopped, Isolated, SendOnly, ReceiveOnly} {
-			t.Run(fmt.Sprintf("%v/%s", pair, fault), func(t *testing.T) {
+	for _, size := range []int{3, 5} {
+		membership, err := vsr.NewMembership(size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, quorum := range QuorumMatrix(membership) {
+			t.Run(fmt.Sprintf("%d/%v/%s", size, quorum.Healthy, quorum.Fault), func(t *testing.T) {
 				config := Default(1)
-				config.FaultUntil = 0
-				quorum := DefaultQuorum(pair, fault)
+				config.Replicas, config.FaultUntil = size, 0
+				quorum.Observe = 150
 				config.Quorum = &quorum
 				trace, err := Run(config, testBuild)
-				if !trace.Result.Quorum.Eligible || (err != nil && (fault != SendOnly || !strings.Contains(err.Error(), "liveness deadline"))) {
+				if err != nil || !trace.Result.Complete || trace.Result.Quorum.FreshCompleted == 0 {
 					t.Fatalf("unexpected verdict: %+v, %v", trace.Result, err)
 				}
-				checkPermanentLinks(t, trace, 3-pair[0]-pair[1], fault)
-				if err == nil {
-					for _, id := range pair {
-						if trace.Result.States[id].Applied < uint64(trace.Result.Completed) {
-							t.Fatalf("replica %d has not caught up: %+v", id, trace.Result)
-						}
+				checkPermanentLinks(t, trace, quorum)
+				for _, id := range quorum.Healthy {
+					if trace.Result.States[id].Applied < uint64(trace.Result.Completed) {
+						t.Fatalf("replica %d has not caught up: %+v", id, trace.Result)
 					}
 				}
 			})
@@ -77,7 +81,7 @@ func TestQuorumDeadlines(t *testing.T) {
 
 	config := Default(1)
 	config.FaultUntil = 0
-	quorum := DefaultQuorum([2]int{0, 1}, Stopped)
+	quorum := DefaultQuorum([]int{0, 1}, Stopped)
 	quorum.Observe, quorum.CatchUpLimit = 2, 1
 	config.Quorum = &quorum
 	trace, err = Run(config, testBuild)
@@ -86,7 +90,7 @@ func TestQuorumDeadlines(t *testing.T) {
 	}
 }
 
-func checkPermanentLinks(t *testing.T, trace *Trace, outside int, fault PermanentFault) {
+func checkPermanentLinks(t *testing.T, trace *Trace, quorum QuorumConfig) {
 	t.Helper()
 	var send vsr.Message
 	for _, entry := range trace.Entries {
@@ -98,7 +102,8 @@ func checkPermanentLinks(t *testing.T, trace *Trace, outside int, fault Permanen
 			if err := json.Unmarshal(entry.Data, &effect); err != nil {
 				t.Fatal(err)
 			}
-			if fault == Stopped && effect.Kind == vsr.SendEffect && effect.Message.From == outside {
+			if quorum.Fault == Stopped && effect.Kind == vsr.SendEffect &&
+				effect.Message.From != trace.Header.Initial.Client && !slices.Contains(quorum.Healthy, effect.Message.From) {
 				t.Fatal("stopped replica sent a message")
 			}
 			send = effect.Message
@@ -107,8 +112,8 @@ func checkPermanentLinks(t *testing.T, trace *Trace, outside int, fault Permanen
 			if err := json.Unmarshal(entry.Data, &delays); err != nil {
 				t.Fatal(err)
 			}
-			incoming := send.To == outside && fault != ReceiveOnly
-			outgoing := send.From == outside && fault != SendOnly
+			incoming := send.To != trace.Header.Initial.Client && !slices.Contains(quorum.Healthy, send.To) && quorum.Fault != ReceiveOnly
+			outgoing := send.From != trace.Header.Initial.Client && !slices.Contains(quorum.Healthy, send.From) && quorum.Fault != SendOnly
 			if incoming || outgoing {
 				if len(delays) != 0 {
 					t.Fatalf("blocked message scheduled: %+v", send)
@@ -125,7 +130,7 @@ func TestQuorumPrefixPendingAndRecoveryEligibility(t *testing.T) {
 	for seed := uint64(1); seed <= 25 && !(pending && ineligible && blockedDelivery); seed++ {
 		config := Default(seed)
 		config.FaultUntil = 25
-		quorum := DefaultQuorum([2]int{0, 1}, Isolated)
+		quorum := DefaultQuorum([]int{0, 1}, Isolated)
 		config.Quorum = &quorum
 		trace, err := Run(config, testBuild)
 		if errors.Is(err, ErrQuorumUnavailable) {
