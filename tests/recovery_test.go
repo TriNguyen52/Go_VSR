@@ -1,28 +1,11 @@
 package tests
 
 import (
-	"go-vsr/internal/vsr"
 	"reflect"
 	"testing"
+
+	"go-vsr/internal/vsr"
 )
-
-func (c *retryCluster) crash(id int) {
-	for other, r := range c.Replicas {
-		if other != id && (c.Stopped[other] || r.Recovering()) {
-			panic("failure budget exceeded")
-		}
-	}
-	c.Crash(id)
-}
-
-func (c *retryCluster) restart(t *testing.T, id int) {
-	t.Helper()
-	if !c.Stopped[id] {
-		t.Fatal("restart requires crash")
-	}
-	c.nextNonce++ // Harness-owned source survives every process replacement.
-	c.effects(t, id, c.Restart(id, c.nextNonce))
-}
 
 func TestRecoveryFencingAndHighestView(t *testing.T) {
 	r, out := vsr.NewRecovering(2, 42)
@@ -69,7 +52,7 @@ func TestRecoveryDemo(t *testing.T) {
 	c := automaticCluster(t)
 	c.start(t, commands[1])
 	until(t, c, func() bool { return c.Replicas[2].State().Applied == 1 && !c.Client.Pending() })
-	c.crash(2)
+	c.crash(t, 2)
 	// Losing one survivor's recovery responses must block recovery but not service.
 	c.drop = func(m vsr.Message) bool { return m.Kind == vsr.RecoveryResponse && m.From == 1 }
 	c.restart(t, 2)
@@ -85,7 +68,7 @@ func TestRecoveryDemo(t *testing.T) {
 		t.Fatal("reconstruction mismatch")
 	}
 	// Crash old primary; recovered backup is now required for the new quorum.
-	c.crash(0)
+	c.crash(t, 0)
 	until(t, c, func() bool { return c.Replicas[1].State().View > 0 && !c.Replicas[1].ChangingView() })
 	duplicate := c.Replicas[1].Step(vsr.Message{Kind: vsr.Request, From: vsr.ClientEndpoint, To: 1, RequestID: 2, Command: commands[1]})
 	if len(duplicate) != 1 || duplicate[0].Message.Kind != vsr.Reply || duplicate[0].Message.Result.Value != 2 {
@@ -102,20 +85,17 @@ func TestRecoveryDemo(t *testing.T) {
 
 func TestRecoveryNonceAndFailureBudget(t *testing.T) {
 	c := automaticCluster(t)
-	c.crash(2)
+	c.crash(t, 2)
 	c.restart(t, 2)
 	old := vsr.Message{Kind: vsr.RecoveryResponse, From: 0, To: 2, Nonce: c.nextNonce}
-	c.crash(2)
+	c.crash(t, 2)
 	c.restart(t, 2)
 	if out := c.Replicas[2].Step(old); len(out) != 0 {
 		t.Fatal(out)
 	}
-	defer func() {
-		if recover() == nil {
-			t.Fatal("allowed overlapping failures")
-		}
-	}()
-	c.crash(0)
+	if err := c.tryCrash(0); err == nil || c.Stopped[0] {
+		t.Fatal("allowed overlapping failures")
+	}
 }
 
 func TestRecoveryOnlyNormalResponds(t *testing.T) {
@@ -155,7 +135,7 @@ func TestRecoveryFencesOldLocalTimers(t *testing.T) {
 	// Queue a local suspicion that would change the replacement's view if fired.
 	c.effects(t, 2, []vsr.Effect{{Kind: vsr.ArmEffect, Message: vsr.Message{
 		Kind: vsr.Suspect, From: 2, To: 2, View: 9}}})
-	c.crash(2)
+	c.crash(t, 2)
 	c.restart(t, 2)
 	until(t, c, func() bool { return !c.Replicas[2].Recovering() })
 	until(t, c, func() bool { return c.Runner.Now() >= 15 })

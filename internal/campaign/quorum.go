@@ -42,9 +42,8 @@ func QuorumMatrix(membership vsr.Membership) []QuorumConfig {
 	var enumerate func(index, next int)
 	enumerate = func(index, next int) {
 		if index == len(healthy) {
-			ids := slices.Clone(healthy)
 			for _, fault := range []PermanentFault{Stopped, Isolated, SendOnly, ReceiveOnly} {
-				cases = append(cases, DefaultQuorum(ids, fault))
+				cases = append(cases, DefaultQuorum(slices.Clone(healthy), fault))
 			}
 			return
 		}
@@ -151,6 +150,41 @@ func (h *host) freezeQuorum() {
 
 func (h *host) quorumWait() sim.Time {
 	return h.Runner.Now() - max(h.requestStarted, h.quorum.Transition)
+}
+
+func (h *host) quorumCanStart() bool {
+	now := h.Runner.Now()
+	if h.config.Quorum.Probe && now < probeRequestTime {
+		return false
+	}
+	if !h.quorum.Eligible {
+		return now < h.config.FaultUntil && h.started < h.config.Operations
+	}
+	return now < h.quorum.ObservationEnd
+}
+
+func (h *host) recordQuorumReply() {
+	q := h.quorum
+	if q == nil || !q.Eligible {
+		return
+	}
+	q.LongestWait = max(q.LongestWait, h.quorumWait())
+	if h.completed == q.StartedAtTransition+1 {
+		q.FirstFreshReply = h.Runner.Now()
+	}
+}
+
+func (h *host) quorumResult() *QuorumResult {
+	q := h.quorum
+	if q == nil || !q.Eligible {
+		return q
+	}
+	q.FreshCompleted = max(0, h.completed-q.StartedAtTransition)
+	if h.Client.Pending() {
+		q.PendingRequest = h.started
+		q.LongestWait = max(q.LongestWait, h.quorumWait())
+	}
+	return q
 }
 
 // Check deadlines after all events at the current tick have been delivered.

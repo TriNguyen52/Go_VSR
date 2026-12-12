@@ -43,6 +43,31 @@ func newRetryCluster(t *testing.T, drop func(vsr.Message) bool) *retryCluster {
 	return c
 }
 
+func (c *retryCluster) crash(t *testing.T, id int) {
+	t.Helper()
+	if err := c.tryCrash(id); err != nil {
+		t.Fatalf("stop replica %d: %v", id, err)
+	}
+}
+
+func (c *retryCluster) tryCrash(id int) error {
+	for other, r := range c.Replicas {
+		if other != id && (c.Stopped[other] || r.Recovering()) {
+			return fmt.Errorf("replica %d is already stopped or recovering", other)
+		}
+	}
+	return c.Crash(id)
+}
+
+func (c *retryCluster) restart(t *testing.T, id int) {
+	t.Helper()
+	if !c.Stopped[id] {
+		t.Fatal("restart requires crash")
+	}
+	c.nextNonce++
+	c.effects(t, id, c.Restart(id, c.nextNonce))
+}
+
 func (c *retryCluster) deliver(t *testing.T, id int, e sim.Event) {
 	t.Helper()
 	if id < vsr.ReplicaCount && c.Stopped[id] {

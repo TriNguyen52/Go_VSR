@@ -32,15 +32,7 @@ func (r *Replica) advanceTime() []Effect {
 			return nil
 		}
 		r.elapsed = 0
-		var out []Effect
-		for id := 0; id < r.membership.Size(); id++ {
-			if id != r.id {
-				out = append(out, Effect{Kind: SendEffect, Message: Message{
-					Kind: Commit, From: r.id, To: id, View: r.state.View, Commit: r.state.Commit,
-				}})
-			}
-		}
-		return out
+		return r.broadcast(nil, Message{Kind: Commit, Commit: r.state.Commit})
 	}
 	// Saturate instead of wrapping either the deadline or the view number.
 	deadline := ^uint64(0)

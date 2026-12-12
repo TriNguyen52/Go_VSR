@@ -4,11 +4,16 @@ This project implements **Viewstamped Replication (VSR)** through a key-value st
 
 ## Try it
 
-Install Go **1.27.3 or later**. CI tests the minimum version on Linux and Windows. From the repository root, run
+Install Go **1.27.3 or later**. The simulator and tests use the Go standard library and run with no external services. CI runs on Linux and Windows.
 
-```powershell
+```sh
+git clone https://github.com/TriNguyen52/Go_VSR.git
+cd Go_VSR
 go test ./...
+go run ./cmd/vsr-campaign -seed 7 -out campaign-traces/quickstart
 ```
+
+The last command simulates a fault campaign and writes `campaign-traces/quickstart/seed-7.json`. Use a fresh output directory when recording the same seed again.
 
 Run these demonstrations with verbose output to see the replicas' progress:
 
@@ -64,10 +69,10 @@ See [recovery protocol details](docs/recovery.md) for nonce handling, timer fenc
 
 ```powershell
 # Five replicas with a quorum of three
-go run ./cmd/vsr-campaign -replicas 5
+go run ./cmd/vsr-campaign -replicas 5 -out campaign-traces/five
 
 # Use a separate disk-backed write-ahead log for each simulated replica
-go run ./cmd/vsr-campaign -replicas 5 -durable
+go run ./cmd/vsr-campaign -replicas 5 -durable -out campaign-traces/five-durable
 
 # Lose a committed reply, restart all five replicas, and retry the same Add
 go test ./internal/campaign -run '^TestFiveReplicaDurableRestart$' -count=1 -v
@@ -75,7 +80,7 @@ go test ./internal/campaign -run '^TestFiveReplicaDurableRestart$' -count=1 -v
 
 Durable replicas sync prepared entries, view state, and commit positions before exposing the corresponding protocol effects. During restart, each replica replays its committed prefix into the key-value store, restores the cached request results, and moves into a new view with any prepared suffix intact. The simulator creates one temporary directory per durable campaign, reopens the same files during replica restarts, and removes the directory at the end. A campaign replay starts from a fresh set of files.
 
-## Seeded fault campaigns and replay (M9)
+## Seeded fault campaigns and replay
 
 Build once, record a run, and replay it using the same executable:
 
@@ -85,7 +90,7 @@ go build -o artifacts/vsr-campaign.exe ./cmd/vsr-campaign
 ./artifacts/vsr-campaign.exe -replay campaign-traces/seed-7.json
 
 # A small campaign: 25 seeds, 20 logical operations per seed.
-./artifacts/vsr-campaign.exe -seed 1 -seeds 25 -operations 20 -out campaign-traces
+./artifacts/vsr-campaign.exe -seed 1 -seeds 25 -operations 20 -out campaign-traces/batch
 ```
 
 Each run records its build, configuration, four independent seeds, fault decisions,
@@ -94,9 +99,8 @@ restart, and requests must finish within 5,000 total virtual time units and
 100,000 dequeued events. Incomplete runs fail and retain their journal. Replay
 checks the recorded decisions, effects, event order, final state, and trace digest;
 an incompatible executable or divergent trace fails explicitly.
-
-See [M9 details and failure diagnostics](M9.md) for limits, regression scenarios,
-and commands. This remains one client with one outstanding request.
+Recording preserves existing journals. Use a new output directory when rerunning
+a seed with the same trace filename.
 
 ## Quorum liveness campaigns
 
@@ -141,6 +145,8 @@ status when it reproduces a failed run.
 
 ## Files
 
+The [code walkthrough](docs/code-walkthrough.md) follows a request from the CLI through the replica and shows which tests to read alongside each protocol path.
+
 | Location | Purpose |
 |---|---|
 | [`internal/kv`](internal/kv) | The integer key-value store and command behavior. |
@@ -157,7 +163,7 @@ status when it reproduces a failed run.
 
 - **Add a KV command.** Implement it in [`internal/kv`](internal/kv) and update the independent reference model in [`internal/checker`](internal/checker).
 - **Change the replication protocol.** Start in [`internal/vsr`](internal/vsr). Run the relevant scenario test, then the full test suite, which includes recorded regression traces.
-- **Add a network fault.** Start with a scripted case in the [network fault lab](tests/network_lab_test.go). To add a seeded fault, work in [`internal/campaign`](internal/campaign) and verify that a recorded run replays.
+- **Add a network fault.** Start with a scripted case in the [network fault lab](docs/network-lab.md). To add a seeded fault, work in [`internal/campaign`](internal/campaign) and verify that a recorded run replays.
 
 Put tests of exported behavior in [`tests/`](tests) and fixtures in [`tests/testdata/`](tests/testdata). Tests and benchmarks that need unexported names live beside the package they exercise. Before opening a pull request, format changed Go files with `gofmt` and run `go vet ./...` and `go test ./...`.
 
