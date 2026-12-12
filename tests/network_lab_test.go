@@ -1,4 +1,4 @@
-package vsr_test
+package tests
 
 import (
 	"fmt"
@@ -28,7 +28,7 @@ func TestNetworkLab(t *testing.T) {
 		labState(t, c, "SETUP: deliver every packet twice; predict application count")
 		c.start(t, commands[1])
 		labConverge(t, c, 1)
-		until(t, c, func() bool { return c.runner.Now() >= 15 })
+		until(t, c, func() bool { return c.Runner.Now() >= 15 })
 		labConverge(t, c, 1)
 		labState(t, c, "RESULT: duplicates delivered; each replica applied Add exactly once")
 	})
@@ -42,15 +42,15 @@ func TestNetworkLab(t *testing.T) {
 			return []sim.Time{1}
 		}
 		c.start(t, commands[1])
-		until(t, c, func() bool { return !c.client.Pending() })
+		until(t, c, func() bool { return !c.Client.Pending() })
 		c.start(t, commands[1])
-		until(t, c, func() bool { return !c.client.Pending() })
-		if c.replicas[2].State().Op != 0 {
+		until(t, c, func() bool { return !c.Client.Pending() })
+		if c.Replicas[2].State().Op != 0 {
 			t.Fatal("fixture did not expose a gap")
 		}
 		labState(t, c, "GAP: r2 received op 2 first; it must fetch op 1 before acknowledging")
 		labConverge(t, c, 2)
-		until(t, c, func() bool { return c.runner.Now() >= 30 })
+		until(t, c, func() bool { return c.Runner.Now() >= 30 })
 		labConverge(t, c, 2)
 		labState(t, c, "RESULT: two Adds applied in order; delayed originals cannot repeat them")
 	})
@@ -89,13 +89,13 @@ func TestNetworkLab(t *testing.T) {
 			return []sim.Time{1}
 		}
 		c.start(t, commands[1])
-		until(t, c, func() bool { return !c.client.Pending() })
+		until(t, c, func() bool { return !c.Client.Pending() })
 		labState(t, c, "client completed while slow backup still has no entry")
-		if c.replicas[2].State().Op != 0 {
+		if c.Replicas[2].State().Op != 0 {
 			t.Fatal("slow backup fixture did not lag")
 		}
 		labConverge(t, c, 1)
-		for _, r := range c.replicas {
+		for _, r := range c.Replicas {
 			if r.State().View != 0 {
 				t.Fatal("unexpected election")
 			}
@@ -105,10 +105,10 @@ func TestNetworkLab(t *testing.T) {
 	t.Run("backup-stop", func(t *testing.T) {
 		c := automaticCluster(t)
 		defer labTrace(t, c)
-		c.stopped[2] = true
+		c.Stopped[2] = true
 		c.start(t, commands[1])
 		labConverge(t, c, 1)
-		if c.replicas[0].State().View != 0 || c.replicas[2].State().Applied != 0 {
+		if c.Replicas[0].State().View != 0 || c.Replicas[2].State().Applied != 0 {
 			t.Fatal("unexpected state")
 		}
 		labState(t, c, "r2 stopped; r0 and r1 complete without changing primary")
@@ -120,13 +120,13 @@ func TestNetworkLab(t *testing.T) {
 			c.drop = func(m vsr.Message) bool { return m.Kind == vsr.Reply || (!committed && m.Kind == vsr.PrepareOK) }
 			c.start(t, commands[1])
 			until(t, c, func() bool {
-				return c.replicas[1].State().Op == 1 && c.replicas[2].State().Op == 1 && (!committed || c.replicas[0].State().Commit == 1)
+				return c.Replicas[1].State().Op == 1 && c.Replicas[2].State().Op == 1 && (!committed || c.Replicas[0].State().Commit == 1)
 			})
-			c.stopped[0] = true
+			c.Stopped[0] = true
 			labState(t, c, "STOP r0; client has no reply and cannot know whether Add committed")
 			c.drop = nil
 			labConverge(t, c, 1)
-			if c.client.Response().View == 0 {
+			if c.Client.Response().View == 0 {
 				t.Fatal("did not fail over")
 			}
 			labState(t, c, "automatic election; same request returns 1 once")
@@ -142,9 +142,9 @@ func TestNetworkLab(t *testing.T) {
 		c.drop = func(m vsr.Message) bool { return m.From < 3 && m.To < 3 && (m.From == 0 || m.To == 0) }
 		c.start(t, commands[1])
 		until(t, c, func() bool {
-			return !c.client.Pending() && c.replicas[1].State().Applied == 1 && c.replicas[2].State().Applied == 1
+			return !c.Client.Pending() && c.Replicas[1].State().Applied == 1 && c.Replicas[2].State().Applied == 1
 		})
-		if c.replicas[0].State().Commit != 0 || c.replicas[0].State().Applied != 0 {
+		if c.Replicas[0].State().Commit != 0 || c.Replicas[0].State().Applied != 0 {
 			t.Fatal("minority executed")
 		}
 		labState(t, c, "majority completes; isolated old primary has only a speculative entry")
@@ -157,11 +157,11 @@ func TestNetworkLab(t *testing.T) {
 		defer labTrace(t, c)
 		c.drop = func(m vsr.Message) bool { return m.From < 3 && m.To < 3 }
 		c.start(t, commands[1])
-		until(t, c, func() bool { return c.runner.Now() >= 120 })
-		if !c.client.Pending() {
+		until(t, c, func() bool { return c.Runner.Now() >= 120 })
+		if !c.Client.Pending() {
 			t.Fatal("client completed without quorum")
 		}
-		for _, r := range c.replicas {
+		for _, r := range c.Replicas {
 			if r.State().Commit != 0 || r.State().Applied != 0 {
 				t.Fatal("executed without quorum")
 			}
@@ -181,14 +181,14 @@ func TestNetworkLab(t *testing.T) {
 			return []sim.Time{1}
 		}
 		c.start(t, commands[1])
-		until(t, c, func() bool { return c.runner.Now() >= 40 })
-		if !c.client.Pending() || c.replicas[1].State().View == 0 {
+		until(t, c, func() bool { return c.Runner.Now() >= 40 })
+		if !c.Client.Pending() || c.Replicas[1].State().View == 0 {
 			t.Fatal("latency did not trigger suspicion")
 		}
 		labState(t, c, "all nodes alive; 80-tick latency exceeds initial 30-tick deadline and triggers suspicion")
 		c.deliveries = nil // Already queued slow packets retain their delivery times.
 		labConverge(t, c, 1)
-		until(t, c, func() bool { return c.runner.Now() >= 140 })
+		until(t, c, func() bool { return c.Runner.Now() >= 140 })
 		labConverge(t, c, 1)
 		labState(t, c, "network timely again; delayed old packets drained without repeating Add")
 	})
@@ -197,21 +197,21 @@ func TestNetworkLab(t *testing.T) {
 func labConverge(t *testing.T, c *retryCluster, n uint64) {
 	t.Helper()
 	until(t, c, func() bool {
-		if c.client.Pending() {
+		if c.Client.Pending() {
 			return false
 		}
-		for id, r := range c.replicas {
-			if !c.stopped[id] && (r.ChangingView() || r.State().Applied != n || r.State().View != c.client.Response().View) {
+		for id, r := range c.Replicas {
+			if !c.Stopped[id] && (r.ChangingView() || r.State().Applied != n || r.State().View != c.Client.Response().View) {
 				return false
 			}
 		}
 		return true
 	})
-	if c.client.Response().Result != (kv.Result{Value: int64(n)}) {
-		t.Fatal(c.client.Response())
+	if c.Client.Response().Result != (kv.Result{Value: int64(n)}) {
+		t.Fatal(c.Client.Response())
 	}
-	for id, r := range c.replicas {
-		if !c.stopped[id] && (c.applies[id] != int(n) || len(r.Snapshot()) != 1 || r.Snapshot()[0].Value != int64(n)) {
+	for id, r := range c.Replicas {
+		if !c.Stopped[id] && (c.applies[id] != int(n) || len(r.Snapshot()) != 1 || r.Snapshot()[0].Value != int64(n)) {
 			t.Fatal("unexpected application", id, r.Snapshot(), c.applies)
 		}
 	}
@@ -219,10 +219,10 @@ func labConverge(t *testing.T, c *retryCluster, n uint64) {
 
 func labState(t *testing.T, c *retryCluster, label string) {
 	t.Helper()
-	t.Logf("t=%d %s; client pending=%v", c.runner.Now(), label, c.client.Pending())
-	for id, r := range c.replicas {
+	t.Logf("t=%d %s; client pending=%v", c.Runner.Now(), label, c.Client.Pending())
+	for id, r := range c.Replicas {
 		s := r.State()
-		t.Logf("  r%d stopped=%v changing=%v view=%d op=%d commit=%d applied=%d kv=%v", id, c.stopped[id], r.ChangingView(), s.View, s.Op, s.Commit, s.Applied, r.Snapshot())
+		t.Logf("  r%d stopped=%v changing=%v view=%d op=%d commit=%d applied=%d kv=%v", id, c.Stopped[id], r.ChangingView(), s.View, s.Op, s.Commit, s.Applied, r.Snapshot())
 	}
 }
 

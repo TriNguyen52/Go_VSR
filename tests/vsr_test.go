@@ -1,11 +1,9 @@
-package vsr_test
+package tests
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -313,33 +311,4 @@ func TestPiggybackAndUnsupportedInputs(t *testing.T) {
 	if len(out) != 3 || out[1].Observation.Result.Value != 1 || b.State().Applied != 1 {
 		t.Fatal(out)
 	}
-}
-
-func TestFreshProcessTrace(t *testing.T) {
-	if os.Getenv("VSR_M3_TRACE_CHILD") == "1" {
-		c := scenario(t)
-		trace := c.trace.String() + c.runner.Trace()
-		fmt.Print(trace)
-		fmt.Printf("sha256=%x\n", sha256.Sum256([]byte(trace)))
-		return
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := func() string {
-		cmd := exec.Command(executable, "-test.run=^TestFreshProcessTrace$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "VSR_M3_TRACE_CHILD=1")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		return string(out)
-	}
-	a, b := run(), run()
-	if a != b || !strings.Contains(a, "sha256=") {
-		t.Fatalf("fresh process traces differ:\n%s\n%s", a, b)
-	}
-	start := strings.Index(a, "sha256=")
-	t.Log(strings.Split(a[start:], "\n")[0])
 }

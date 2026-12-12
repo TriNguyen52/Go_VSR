@@ -3,6 +3,6 @@ vsr-implementation-milestones.md
 vsr-go-research-report.md
 artifacts/
 tools/
-internal/vsr/visualization_test.go
 docs/
+tests/visualization_test.go
 campaign-traces/

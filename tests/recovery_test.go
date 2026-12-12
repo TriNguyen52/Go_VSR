@@ -1,4 +1,4 @@
-package vsr_test
+package tests
 
 import (
 	"go-vsr/internal/vsr"
@@ -7,29 +7,21 @@ import (
 )
 
 func (c *retryCluster) crash(id int) {
-	for other, r := range c.replicas {
-		if other != id && (c.stopped[other] || r.Recovering()) {
+	for other, r := range c.Replicas {
+		if other != id && (c.Stopped[other] || r.Recovering()) {
 			panic("failure budget exceeded")
 		}
 	}
-	c.stopped[id] = true
-	c.runner.Cancel(endpoint(id), c.tokens[id])
-	c.runner.Cancel(endpoint(id), c.clockTokens[id])
-	c.incarnation[id]++
+	c.Crash(id)
 }
 
 func (c *retryCluster) restart(t *testing.T, id int) {
 	t.Helper()
-	if !c.stopped[id] {
+	if !c.Stopped[id] {
 		t.Fatal("restart requires crash")
 	}
 	c.nextNonce++ // Harness-owned source survives every process replacement.
-	var out []vsr.Effect
-	c.replicas[id], out = vsr.NewRecovering(id, c.nextNonce)
-	c.checker.Restart(id)
-	c.stopped[id] = false
-	c.clockTokens[id] = c.runner.Arm(endpoint(id), "clock", 1)
-	c.effects(t, id, out)
+	c.effects(t, id, c.Restart(id, c.nextNonce))
 }
 
 func TestRecoveryFencingAndHighestView(t *testing.T) {
@@ -37,7 +29,7 @@ func TestRecoveryFencingAndHighestView(t *testing.T) {
 	if len(out) != 3 {
 		t.Fatal(out)
 	}
-	for _, kind := range []vsr.Kind{vsr.Prepare, vsr.StartView, vsr.Suspect, vsr.StartViewChange, vsr.DoViewChange, vsr.Request, vsr.Recovery, vsr.Retry, vsr.ViewRetry, vsr.TransferRetry} {
+	for _, kind := range []vsr.Kind{vsr.Prepare, vsr.StartView, vsr.Suspect, vsr.StartViewChange, vsr.DoViewChange, vsr.Request, vsr.Recovery, vsr.Retry, vsr.ViewRetry, vsr.TransferRetry, vsr.StateTransfer} {
 		if got := r.Step(vsr.Message{Kind: kind, From: 0, To: 2, View: 3, Op: 1, RequestID: 1}); len(got) != 0 {
 			t.Fatal(kind, got)
 		}
@@ -57,6 +49,11 @@ func TestRecoveryFencingAndHighestView(t *testing.T) {
 	}
 	primary.View, primary.Op, primary.Commit = 3, 1, 1
 	primary.Entries = []vsr.LogEntry{{RequestID: 1, Command: commands[1]}}
+	suffix := primary
+	suffix.TransferBase = 1
+	if effects := r.Step(suffix); len(effects) != 0 || !r.Recovering() || r.State() != (vsr.Counters{}) {
+		t.Fatal("recovering replica accepted a catch-up suffix", effects, r.State())
+	}
 	r.Step(primary)
 	if r.Recovering() || r.State().Applied != 1 {
 		t.Fatal(r.State())
@@ -71,33 +68,33 @@ func TestRecoveryFencingAndHighestView(t *testing.T) {
 func TestRecoveryDemo(t *testing.T) {
 	c := automaticCluster(t)
 	c.start(t, commands[1])
-	until(t, c, func() bool { return c.replicas[2].State().Applied == 1 && !c.client.Pending() })
+	until(t, c, func() bool { return c.Replicas[2].State().Applied == 1 && !c.Client.Pending() })
 	c.crash(2)
 	// Losing one survivor's recovery responses must block recovery but not service.
 	c.drop = func(m vsr.Message) bool { return m.Kind == vsr.RecoveryResponse && m.From == 1 }
 	c.restart(t, 2)
-	c.runner.Run(100)
-	if !c.replicas[2].Recovering() || c.replicas[2].State().Applied != 0 {
+	c.Runner.Run(100)
+	if !c.Replicas[2].Recovering() || c.Replicas[2].State().Applied != 0 {
 		t.Fatal("one response recovered replica")
 	}
 	c.start(t, commands[1])
-	until(t, c, func() bool { return !c.client.Pending() })
+	until(t, c, func() bool { return !c.Client.Pending() })
 	c.drop = nil
-	until(t, c, func() bool { return !c.replicas[2].Recovering() })
-	if !reflect.DeepEqual(c.replicas[0].Snapshot(), c.replicas[2].Snapshot()) {
+	until(t, c, func() bool { return !c.Replicas[2].Recovering() })
+	if !reflect.DeepEqual(c.Replicas[0].Snapshot(), c.Replicas[2].Snapshot()) {
 		t.Fatal("reconstruction mismatch")
 	}
 	// Crash old primary; recovered backup is now required for the new quorum.
 	c.crash(0)
-	until(t, c, func() bool { return c.replicas[1].State().View > 0 && !c.replicas[1].ChangingView() })
-	duplicate := c.replicas[1].Step(vsr.Message{Kind: vsr.Request, From: vsr.ClientEndpoint, To: 1, RequestID: 2, Command: commands[1]})
+	until(t, c, func() bool { return c.Replicas[1].State().View > 0 && !c.Replicas[1].ChangingView() })
+	duplicate := c.Replicas[1].Step(vsr.Message{Kind: vsr.Request, From: vsr.ClientEndpoint, To: 1, RequestID: 2, Command: commands[1]})
 	if len(duplicate) != 1 || duplicate[0].Message.Kind != vsr.Reply || duplicate[0].Message.Result.Value != 2 {
 		t.Fatal(duplicate)
 	}
 	c.start(t, commands[1])
-	until(t, c, func() bool { return !c.client.Pending() && c.replicas[2].State().Applied == 3 })
-	if c.client.Response().Result.Value != 3 {
-		t.Fatal(c.client.Response())
+	until(t, c, func() bool { return !c.Client.Pending() && c.Replicas[2].State().Applied == 3 })
+	if c.Client.Response().Result.Value != 3 {
+		t.Fatal(c.Client.Response())
 	}
 	t.Log("\n" + c.trace.String())
 	t.Log("blank r2 recovered x=2; primary r0 failed; recovered r2 joined quorum; next Add returned 3")
@@ -110,7 +107,7 @@ func TestRecoveryNonceAndFailureBudget(t *testing.T) {
 	old := vsr.Message{Kind: vsr.RecoveryResponse, From: 0, To: 2, Nonce: c.nextNonce}
 	c.crash(2)
 	c.restart(t, 2)
-	if out := c.replicas[2].Step(old); len(out) != 0 {
+	if out := c.Replicas[2].Step(old); len(out) != 0 {
 		t.Fatal(out)
 	}
 	defer func() {
@@ -160,9 +157,9 @@ func TestRecoveryFencesOldLocalTimers(t *testing.T) {
 		Kind: vsr.Suspect, From: 2, To: 2, View: 9}}})
 	c.crash(2)
 	c.restart(t, 2)
-	until(t, c, func() bool { return !c.replicas[2].Recovering() })
-	until(t, c, func() bool { return c.runner.Now() >= 15 })
-	if c.replicas[2].State().View != 0 {
+	until(t, c, func() bool { return !c.Replicas[2].Recovering() })
+	until(t, c, func() bool { return c.Runner.Now() >= 15 })
+	if c.Replicas[2].State().View != 0 {
 		t.Fatal("old local callback reached replacement")
 	}
 }

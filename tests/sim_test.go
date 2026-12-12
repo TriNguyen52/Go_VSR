@@ -1,4 +1,4 @@
-package sim_test
+package tests
 
 import (
 	"fmt"
@@ -25,7 +25,7 @@ func demo() *sim.Runner {
 	return r
 }
 
-func ExampleRunner() {
+func Example_runner() {
 	fmt.Print(demo().Trace())
 	// Output:
 	// 2 #2 deliver message from="a" to="b" payload=6669727374 timer="" generation=0

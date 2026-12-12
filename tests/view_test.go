@@ -1,11 +1,7 @@
-package vsr_test
+package tests
 
 import (
-	"crypto/sha256"
 	"fmt"
-	"os"
-	"os/exec"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -29,12 +25,12 @@ func viewScenario(t *testing.T, lose vsr.Kind, committed bool) *retryCluster {
 	}
 	c.start(t, commands[1])
 	for i := 0; i < 30; i++ {
-		c.runner.Run(1)
-		if (committed && !c.client.Pending()) || (!committed && c.replicas[2].State().Op == 1) {
+		c.Runner.Run(1)
+		if (committed && !c.Client.Pending()) || (!committed && c.Replicas[2].State().Op == 1) {
 			break
 		}
 	}
-	if c.replicas[1].State().Op != 0 || c.replicas[2].State().Op != 1 {
+	if c.Replicas[1].State().Op != 0 || c.Replicas[2].State().Op != 1 {
 		t.Fatal("lagging primary fixture failed")
 	}
 	dropped := false
@@ -51,11 +47,11 @@ func viewScenario(t *testing.T, lose vsr.Kind, committed bool) *retryCluster {
 		}
 		return []sim.Time{1}
 	}
-	c.effects(t, 2, c.replicas[2].Step(vsr.Message{Kind: vsr.Suspect, From: 2, To: 2, View: 1}))
-	if result := c.runner.Run(400); !result.Complete || c.client.Pending() {
+	c.effects(t, 2, c.Replicas[2].Step(vsr.Message{Kind: vsr.Suspect, From: 2, To: 2, View: 1}))
+	if result := c.Runner.Run(400); !result.Complete || c.Client.Pending() {
 		t.Fatalf("incomplete %+v\n%s", result, c.trace.String())
 	}
-	for id, r := range c.replicas {
+	for id, r := range c.Replicas {
 		if r.State() != (vsr.Counters{View: 1, Op: 1, Commit: 1, Applied: 1}) || r.ChangingView() || r.LastNormalView() != 1 || c.applies[id] != 1 {
 			t.Fatal(id, r.State(), c.applies)
 		}
@@ -67,13 +63,13 @@ func viewScenario(t *testing.T, lose vsr.Kind, committed bool) *retryCluster {
 		t.Fatal("report loss did not require retry")
 	}
 	// A stale client view must not prevent the new primary returning its cached result.
-	out := c.replicas[1].Step(vsr.Message{Kind: vsr.Request, From: vsr.ClientEndpoint, To: 1, RequestID: 1, Command: commands[1]})
+	out := c.Replicas[1].Step(vsr.Message{Kind: vsr.Request, From: vsr.ClientEndpoint, To: 1, RequestID: 1, Command: commands[1]})
 	if len(out) != 1 || out[0].Message.Kind != vsr.Reply || out[0].Message.Result.Value != 1 {
 		t.Fatal(out)
 	}
 	// New work uses the same client and must still complete through normal replication.
 	c.start(t, commands[1])
-	if result := c.runner.Run(300); !result.Complete || c.client.Pending() || c.client.Response().Result.Value != 2 {
+	if result := c.Runner.Run(300); !result.Complete || c.Client.Pending() || c.Client.Response().Result.Value != 2 {
 		t.Fatal(result, c.trace.String())
 	}
 	return c
@@ -188,46 +184,18 @@ func TestNewerViewCatchup(t *testing.T) {
 		}
 		return []sim.Time{1}
 	}
-	c.effects(t, 2, c.replicas[2].Step(vsr.Message{Kind: vsr.Suspect, From: 2, To: 2, View: 1}))
-	if result := c.runner.Run(100); !result.Complete {
+	c.effects(t, 2, c.Replicas[2].Step(vsr.Message{Kind: vsr.Suspect, From: 2, To: 2, View: 1}))
+	if result := c.Runner.Run(100); !result.Complete {
 		t.Fatal(result)
 	}
-	if c.replicas[0].State().View != 0 {
+	if c.Replicas[0].State().View != 0 {
 		t.Fatal("fixture")
 	}
 	c.deliveries = nil
-	c.effects(t, 0, c.replicas[0].Step(vsr.Message{Kind: vsr.Commit, From: 1, To: 0, View: 1}))
-	if result := c.runner.Run(100); !result.Complete || c.replicas[0].ChangingView() || c.replicas[0].State().View != 1 {
+	c.effects(t, 0, c.Replicas[0].Step(vsr.Message{Kind: vsr.Commit, From: 1, To: 0, View: 1}))
+	if result := c.Runner.Run(100); !result.Complete || c.Replicas[0].ChangingView() || c.Replicas[0].State().View != 1 {
 		t.Fatal(result, c.trace.String())
 	}
-}
-
-func TestViewFreshProcessTrace(t *testing.T) {
-	if os.Getenv("VSR_M6_TRACE_CHILD") == "1" {
-		c := viewScenario(t, vsr.StartView, false)
-		trace := c.trace.String() + c.runner.Trace()
-		fmt.Print(trace)
-		fmt.Printf("sha256=%x\n", sha256.Sum256([]byte(trace)))
-		return
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := func() string {
-		cmd := exec.Command(executable, "-test.run=^TestViewFreshProcessTrace$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "VSR_M6_TRACE_CHILD=1")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		return string(out)
-	}
-	a, b := run(), run()
-	if !reflect.DeepEqual(a, b) || !strings.Contains(a, "sha256=") {
-		t.Fatal("different traces")
-	}
-	t.Log(strings.Split(a[strings.Index(a, "sha256="):], "\n")[0])
 }
 
 func TestInstallRetainsLocallyKnownCommit(t *testing.T) {

@@ -10,20 +10,29 @@ func copyHistory(m Message) Message {
 }
 
 func (r *Replica) historyMessage(kind Kind, to int) Message {
-	m := Message{Kind: kind, From: r.id, To: to, View: r.state.View,
-		LastNormalView: r.lastNormalView, Op: r.state.Op, Commit: r.state.Commit}
-	for _, e := range r.log {
-		m.Entries = append(m.Entries, LogEntry{e.requestID, e.command})
+	return Message{Kind: kind, From: r.id, To: to, View: r.state.View,
+		LastNormalView: r.lastNormalView, Op: r.state.Op, Commit: r.state.Commit, Entries: r.historyEntries(0)}
+}
+
+func (r *Replica) historyEntries(start uint64) []LogEntry {
+	log := r.log[start:]
+	if len(log) == 0 {
+		return nil
 	}
-	return m
+	entries := make([]LogEntry, len(log))
+	for i, e := range log {
+		entries[i] = LogEntry{RequestID: e.requestID, Command: e.command}
+	}
+	return entries
 }
 
 func validHistory(m Message) bool {
-	if m.Op != uint64(len(m.Entries)) || m.Commit > m.Op {
-		return false
-	}
+	return m.TransferBase == 0 && m.Op == uint64(len(m.Entries)) && m.Commit <= m.Op && orderedRequests(m.Entries)
+}
+
+func orderedRequests(entries []LogEntry) bool {
 	var previous uint64
-	for _, e := range m.Entries {
+	for _, e := range entries {
 		if e.RequestID <= previous {
 			return false
 		}

@@ -10,16 +10,12 @@ import (
 	"go-vsr/internal/kv"
 	"go-vsr/internal/sim"
 	"go-vsr/internal/vsr"
+	"go-vsr/internal/vsrsim"
 )
 
 const Version = "vsr-campaign-1"
 
-const (
-	clockInterval sim.Time = 1
-	replicaRetry  sim.Time = 10
-	clientRetry   sim.Time = 30
-	healedDelay   sim.Time = 1
-)
+const healedDelay sim.Time = 1
 
 // Build identifies the code executing a trace, not just its source commit.
 // The CLI supplies the executable digest so uncommitted edits are distinguished.
@@ -78,7 +74,7 @@ type Initial struct {
 
 func initialState() Initial {
 	return Initial{ReplicaIDs: [3]int{0, 1, 2}, Client: vsr.ClientEndpoint, Empty: true,
-		ClockInterval: clockInterval, ReplicaRetry: replicaRetry, ClientRetry: clientRetry, HealedDelay: healedDelay}
+		ClockInterval: vsrsim.ClockInterval, ReplicaRetry: vsrsim.ReplicaRetry, ClientRetry: vsrsim.ClientRetry, HealedDelay: healedDelay}
 }
 
 // Entry stores one decision or one observed boundary in execution order.
