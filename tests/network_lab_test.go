@@ -105,7 +105,7 @@ func TestNetworkLab(t *testing.T) {
 	t.Run("backup-stop", func(t *testing.T) {
 		c := automaticCluster(t)
 		defer labTrace(t, c)
-		c.Stopped[2] = true
+		c.crash(t, 2)
 		c.start(t, commands[1])
 		labConverge(t, c, 1)
 		if c.Replicas[0].State().View != 0 || c.Replicas[2].State().Applied != 0 {
@@ -117,12 +117,7 @@ func TestNetworkLab(t *testing.T) {
 		t.Run(fmt.Sprintf("primary-stop/committed=%v", committed), func(t *testing.T) {
 			c := automaticCluster(t)
 			defer labTrace(t, c)
-			c.drop = func(m vsr.Message) bool { return m.Kind == vsr.Reply || (!committed && m.Kind == vsr.PrepareOK) }
-			c.start(t, commands[1])
-			until(t, c, func() bool {
-				return c.Replicas[1].State().Op == 1 && c.Replicas[2].State().Op == 1 && (!committed || c.Replicas[0].State().Commit == 1)
-			})
-			c.Stopped[0] = true
+			stopPrimaryBeforeReply(t, c, committed)
 			labState(t, c, "STOP r0; client has no reply and cannot know whether Add committed")
 			c.drop = nil
 			labConverge(t, c, 1)

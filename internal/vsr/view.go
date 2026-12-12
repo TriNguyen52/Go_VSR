@@ -15,18 +15,7 @@ func (r *Replica) historyMessage(kind Kind, to int) Message {
 }
 
 func validHistory(m Message) bool {
-	return m.TransferBase == 0 && m.Op == uint64(len(m.Entries)) && m.Commit <= m.Op && orderedRequests(m.Entries)
-}
-
-func orderedRequests(entries []LogEntry) bool {
-	var previous uint64
-	for _, e := range entries {
-		if e.RequestID <= previous {
-			return false
-		}
-		previous = e.RequestID
-	}
-	return true
+	return m.TransferBase == 0 && m.Op == uint64(len(m.Entries)) && m.Commit <= m.Op && orderedRequests(m.Entries, 0)
 }
 
 func (r *Replica) enterView(view uint64) {
@@ -41,12 +30,7 @@ func (r *Replica) enterView(view uint64) {
 }
 
 func (r *Replica) viewRetry() []Effect {
-	var out []Effect
-	for id := 0; id < r.membership.Size(); id++ {
-		if id != r.id {
-			out = append(out, Effect{Kind: SendEffect, Message: Message{Kind: StartViewChange, From: r.id, To: id, View: r.state.View}})
-		}
-	}
+	out := r.broadcast(nil, Message{Kind: StartViewChange})
 	if r.report != nil {
 		out = append(out, Effect{Kind: SendEffect, Message: copyHistory(*r.report)})
 	}
@@ -56,23 +40,18 @@ func (r *Replica) viewRetry() []Effect {
 // install preserves the executed prefix and its results, and replaces only the
 // speculative suffix. It never replays into an already populated application.
 func (r *Replica) install(m Message, out *[]Effect) {
-	if m.Op < r.state.Commit {
+	commit := r.state.Commit
+	if m.Op < commit {
 		panic("vsr: installation loses committed history")
 	}
-	for i := uint64(0); i < r.state.Commit; i++ {
-		if m.Entries[i].RequestID != r.log[i].requestID || m.Entries[i].Command != r.log[i].command {
+	for i, e := range m.Entries[:commit] {
+		if !r.log[i].matches(e.RequestID, e.Command) {
 			panic("vsr: installation conflicts with committed history")
 		}
 	}
-	if r.disk != nil {
-		r.disk.prefix = min(r.disk.prefix, r.state.Commit)
-	}
-	r.log = r.log[:r.state.Commit]
-	for _, e := range m.Entries[r.state.Commit:] {
-		r.log = append(r.log, entry{requestID: e.RequestID, command: e.Command})
-	}
+	r.replaceLogSuffix(commit, m.Entries[commit:])
 	r.rebuildRecords()
-	r.state.View, r.state.Op = m.View, m.Op
+	r.state.View = m.View
 	r.changing = false
 	r.elapsed = 0
 	r.lastNormalView = m.View
@@ -191,7 +170,7 @@ func (r *Replica) viewStep(m Message) ([]Effect, bool) {
 		}
 	}
 	if m.Kind == DoViewChange && r.reports[m.From] == nil {
-		m.Entries = append([]LogEntry(nil), m.Entries...)
+		m = copyHistory(m)
 		r.reports[m.From] = &m
 	}
 	if r.id != r.membership.Primary(r.state.View) {
@@ -227,11 +206,10 @@ func (r *Replica) viewStep(m Message) ([]Effect, bool) {
 		}
 	}
 	for op := before + 1; op <= r.state.Commit; op++ {
-		e := r.log[op-1]
-		out = append(out, Effect{Kind: SendEffect, Message: Message{Kind: Reply, From: r.id, To: r.membership.Client(), View: r.state.View, Op: op, Commit: r.state.Commit, RequestID: e.requestID, Result: e.result}})
+		out = append(out, r.reply(r.membership.Client(), op))
 	}
 	if r.state.Op > r.state.Commit {
-		out = append(out, Effect{Kind: ArmEffect, Message: Message{Kind: Retry, From: r.id, To: r.id, View: r.state.View, Op: r.state.Op}})
+		out = append(out, r.armPrepareRetry())
 	}
 	return out, true
 }

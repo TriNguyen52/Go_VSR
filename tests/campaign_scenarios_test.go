@@ -125,12 +125,7 @@ func healScenario(t *testing.T, c *retryCluster, operations uint64) {
 
 func crashBeforeReply(t *testing.T, committed bool) *retryCluster {
 	c := automaticCluster(t)
-	c.drop = func(m vsr.Message) bool { return m.Kind == vsr.Reply || (!committed && m.Kind == vsr.PrepareOK) }
-	c.start(t, commands[1])
-	until(t, c, func() bool {
-		return c.Replicas[1].State().Op == 1 && c.Replicas[2].State().Op == 1 && (!committed || c.Replicas[0].State().Commit == 1)
-	})
-	c.crash(0)
+	stopPrimaryBeforeReply(t, c, committed)
 	c.drop = nil
 	until(t, c, func() bool { return !c.Client.Pending() })
 	if c.Client.Response().Result.Value != 1 {
@@ -184,7 +179,7 @@ func obsoleteRecovery(t *testing.T) *retryCluster {
 	// A local pre-crash callback and old network PREPARE remain scheduled.
 	c.effects(t, 2, []vsr.Effect{{Kind: vsr.ArmEffect, Message: vsr.Message{Kind: vsr.Suspect, From: 2, To: 2, View: 9}}})
 	c.Runner.Send(endpoint(0), endpoint(2), mustMessage(t, vsr.Message{Kind: vsr.Prepare, From: 0, To: 2, Op: 1, RequestID: 1, Command: commands[1]}), 15)
-	c.crash(2)
+	c.crash(t, 2)
 	c.deliveries = func(m vsr.Message) []sim.Time {
 		if m.Kind == vsr.RecoveryResponse {
 			return []sim.Time{20}
@@ -194,7 +189,7 @@ func obsoleteRecovery(t *testing.T) *retryCluster {
 	c.restart(t, 2)
 	oldNonce := c.nextNonce
 	until(t, c, func() bool { return c.Runner.Now() >= 8 })
-	c.crash(2)
+	c.crash(t, 2)
 	c.drop = func(m vsr.Message) bool { return m.Kind == vsr.RecoveryResponse && m.Nonce != oldNonce }
 	c.restart(t, 2)
 	until(t, c, func() bool { return c.Runner.Now() >= 30 })
@@ -228,7 +223,7 @@ func laggingNewPrimary(t *testing.T) *retryCluster {
 	if c.Replicas[1].State().Op != 0 {
 		t.Fatal("new primary is not lagging")
 	}
-	c.crash(0)
+	c.crash(t, 0)
 	lost := false
 	c.drop = func(m vsr.Message) bool {
 		if m.Kind == vsr.DoViewChange && !lost {

@@ -169,25 +169,6 @@ func (r *Replica) Log() []kv.Command {
 	return commands
 }
 
-func (r *Replica) historySuffix(prefix uint64) []LogEntry {
-	log := r.log[prefix:]
-	if len(log) == 0 {
-		return nil
-	}
-	entries := make([]LogEntry, len(log))
-	for i, e := range log {
-		entries[i] = LogEntry{RequestID: e.requestID, Command: e.command}
-	}
-	return entries
-}
-
-func (r *Replica) rebuildRecords() {
-	clear(r.records)
-	for i, e := range r.log {
-		r.records[e.requestID] = uint64(i + 1)
-	}
-}
-
 // Acknowledgments returns the distinct backup count for the latest proposal.
 func (r *Replica) Acknowledgments() int {
 	n := 0
@@ -228,60 +209,16 @@ func (r *Replica) step(m Message) []Effect {
 	}
 	primary := r.membership.Primary(r.state.View)
 	var effects []Effect
-	send := func(m Message) {
-		m.From, m.View = r.id, r.state.View
-		effects = append(effects, Effect{Kind: SendEffect, Message: m})
-	}
-	broadcast := func(m Message) {
-		for id := 0; id < r.membership.Size(); id++ {
-			if id != r.id {
-				m.To = id
-				send(m)
-			}
-		}
-	}
-	prepare := func() {
-		e := r.log[r.state.Op-1]
-		broadcast(Message{Kind: Prepare, Op: r.state.Op, Commit: r.state.Commit, Command: e.command, RequestID: e.requestID})
-	}
-	arm := func() {
-		effects = append(effects, Effect{Kind: ArmEffect, Message: Message{Kind: Retry, From: r.id, To: r.id, View: r.state.View, Op: r.state.Op}})
-	}
 	switch m.Kind {
 	case FetchState, StateTransfer, TransferRetry:
 		return r.transfer(m)
 	case Request:
-		if m.From != r.membership.Client() || m.RequestID == 0 {
-			return nil
-		}
-		if r.id != primary {
-			r.pendingClient = max(r.pendingClient, m.RequestID)
-			return nil
-		}
-		if op, ok := r.records[m.RequestID]; ok {
-			e := r.log[op-1]
-			if e.command != m.Command {
-				send(Message{Kind: Reject, To: m.From, RequestID: m.RequestID})
-			} else if op <= r.state.Commit {
-				send(Message{Kind: Reply, To: m.From, RequestID: m.RequestID, Op: op, Commit: r.state.Commit, Result: e.result})
-			} else {
-				prepare() // Reuse the pending position and its existing timer.
-			}
-			return effects
-		}
-		if r.state.Op != r.state.Commit || (len(r.log) > 0 && m.RequestID <= r.log[len(r.log)-1].requestID) {
-			return nil
-		}
-		r.appendEntry(m.RequestID, m.Command)
-		clear(r.acks)
-		prepare()
-		arm()
+		return r.handleRequest(m, primary)
 	case Retry:
 		if r.id != primary || m.From != r.id || m.Op != r.state.Op || r.state.Op == r.state.Commit {
 			return nil
 		}
-		prepare()
-		arm()
+		return r.prepareAndArmRetry()
 	case Prepare:
 		if r.id == primary || m.From != primary || m.Op == 0 || m.Commit >= m.Op || m.RequestID == 0 {
 			return nil
@@ -291,22 +228,18 @@ func (r *Replica) step(m Message) []Effect {
 			return r.fetch(m.Op, m.Commit)
 		}
 		if m.Op <= r.state.Op {
-			e := r.log[m.Op-1]
-			if e.command != m.Command || e.requestID != m.RequestID {
+			if !r.log[m.Op-1].matches(m.RequestID, m.Command) {
 				return nil
 			}
 		} else {
-			if _, exists := r.records[m.RequestID]; exists {
-				return nil
-			}
-			if len(r.log) > 0 && m.RequestID <= r.log[len(r.log)-1].requestID {
+			if m.RequestID <= lastRequestID(r.log) {
 				return nil
 			}
 			r.appendEntry(m.RequestID, m.Command)
 		}
 		r.advance(m.Commit, &effects)
 		r.primaryActivity()
-		send(Message{Kind: PrepareOK, To: primary, Op: m.Op})
+		effects = append(effects, r.send(Message{Kind: PrepareOK, To: primary, Op: m.Op}))
 		r.finishTransfer(&effects)
 	case PrepareOK:
 		if r.id != primary || !r.membership.Contains(m.From) || m.From == primary ||
@@ -317,11 +250,11 @@ func (r *Replica) step(m Message) []Effect {
 		if 1+r.Acknowledgments() < r.membership.Quorum() {
 			return nil
 		}
-		result := r.advance(m.Op, &effects)
+		r.advance(m.Op, &effects)
 		// Tell backups about the commit immediately instead of waiting
 		// for the next prepare or a periodic COMMIT.
-		broadcast(Message{Kind: Commit, Commit: r.state.Commit})
-		send(Message{Kind: Reply, To: r.membership.Client(), RequestID: r.log[m.Op-1].requestID, Op: m.Op, Commit: r.state.Commit, Result: result})
+		effects = r.broadcast(effects, Message{Kind: Commit, Commit: r.state.Commit})
+		effects = append(effects, r.reply(r.membership.Client(), m.Op))
 		effects = append(effects, Effect{Kind: CancelEffect})
 	case Commit:
 		if r.id == primary || m.From != primary {
@@ -338,15 +271,70 @@ func (r *Replica) step(m Message) []Effect {
 	return effects
 }
 
-func (r *Replica) appendEntry(requestID uint64, command kv.Command) {
-	r.log = append(r.log, entry{command: command, requestID: requestID})
-	r.state.Op++
-	r.records[requestID] = r.state.Op
+func (r *Replica) handleRequest(m Message, primary int) []Effect {
+	if m.From != r.membership.Client() || m.RequestID == 0 {
+		return nil
+	}
+	if r.id != primary {
+		r.pendingClient = max(r.pendingClient, m.RequestID)
+		return nil
+	}
+	if op, ok := r.records[m.RequestID]; ok {
+		e := r.log[op-1]
+		if e.command != m.Command {
+			return []Effect{r.send(Message{Kind: Reject, To: m.From, RequestID: m.RequestID})}
+		}
+		if op <= r.state.Commit {
+			return []Effect{r.reply(m.From, op)}
+		}
+		// Reuse the pending position and its existing timer.
+		return r.prepare()
+	}
+	if r.state.Op != r.state.Commit || m.RequestID <= lastRequestID(r.log) {
+		return nil
+	}
+	r.appendEntry(m.RequestID, m.Command)
+	clear(r.acks)
+	return r.prepareAndArmRetry()
+}
+
+func (r *Replica) send(m Message) Effect {
+	m.From, m.View = r.id, r.state.View
+	return Effect{Kind: SendEffect, Message: m}
+}
+
+func (r *Replica) broadcast(effects []Effect, m Message) []Effect {
+	for id := 0; id < r.membership.Size(); id++ {
+		if id != r.id {
+			m.To = id
+			effects = append(effects, r.send(m))
+		}
+	}
+	return effects
+}
+
+func (r *Replica) reply(to int, op uint64) Effect {
+	e := r.log[op-1]
+	return r.send(Message{Kind: Reply, To: to, RequestID: e.requestID, Op: op, Commit: r.state.Commit, Result: e.result})
+}
+
+func (r *Replica) prepare() []Effect {
+	e := r.log[r.state.Op-1]
+	return r.broadcast(nil, Message{Kind: Prepare, Op: r.state.Op, Commit: r.state.Commit, Command: e.command, RequestID: e.requestID})
+}
+
+func (r *Replica) prepareAndArmRetry() []Effect {
+	return append(r.prepare(), r.armPrepareRetry())
+}
+
+func (r *Replica) armPrepareRetry() Effect {
+	return Effect{Kind: ArmEffect, Message: Message{
+		Kind: Retry, From: r.id, To: r.id, View: r.state.View, Op: r.state.Op,
+	}}
 }
 
 // advance commits and executes log entries in order through target.
-func (r *Replica) advance(target uint64, effects *[]Effect) kv.Result {
-	var result kv.Result
+func (r *Replica) advance(target uint64, effects *[]Effect) {
 	for r.state.Commit < target {
 		r.state.Commit++
 		e := &r.log[r.state.Commit-1]
@@ -358,10 +346,8 @@ func (r *Replica) advance(target uint64, effects *[]Effect) kv.Result {
 			}})
 		}
 		observe(Committed, kv.Result{})
-		result = r.store.Apply(command)
-		e.result = result
+		e.result = r.store.Apply(command)
 		r.state.Applied++
-		observe(Applied, result)
+		observe(Applied, e.result)
 	}
-	return result
 }

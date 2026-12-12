@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -22,7 +21,7 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -44,6 +43,9 @@ func buildIdentity() (campaign.Build, error) {
 	}
 	b := campaign.Build{Revision: "unknown", Toolchain: runtime.Version(), ExecutableSHA256: fmt.Sprintf("%x", hash.Sum(nil))}
 	if info, ok := debug.ReadBuildInfo(); ok {
+		if info.Main.Version != "" && info.Main.Version != "(devel)" {
+			b.Revision = info.Main.Version
+		}
 		for _, setting := range info.Settings {
 			if setting.Key == "vcs.revision" {
 				b.Revision = setting.Value
@@ -53,134 +55,147 @@ func buildIdentity() (campaign.Build, error) {
 			}
 		}
 	}
-	// go run does not always embed VCS settings. Only read the local repository;
-	// no global Git settings are changed and no network access is performed.
-	if b.Revision == "unknown" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return b, err
-		}
-		git := func(args ...string) ([]byte, error) {
-			return exec.Command("git", append([]string{"-c", "safe.directory=" + filepath.ToSlash(cwd)}, args...)...).Output()
-		}
-		out, err := git("rev-parse", "HEAD")
-		if err != nil {
-			return b, fmt.Errorf("cannot record project revision: %w; build inside the project", err)
-		}
-		b.Revision = strings.TrimSpace(string(out))
-		out, err = git("status", "--porcelain")
-		if err != nil {
-			return b, err
-		}
-		b.Dirty = len(out) > 0
-	}
 	return b, nil
 }
 
-func run() error {
-	seed := flag.Uint64("seed", 1, "first master seed (four independent streams are derived)")
-	count := flag.Int("seeds", 1, "number of consecutive seeds")
-	replicas := flag.Int("replicas", vsr.ReplicaCount, "number of replicas in the fixed group (odd, at least three)")
-	durable := flag.Bool("durable", false, "use a separate synced disk log for each replica and reopen it on restart")
-	ops := flag.Int("operations", 20, "logical operations per seed in full-heal mode, or during the quorum fault prefix")
-	faultUntil := flag.Int64("fault-until", 200, "virtual time when the random fault phase ends")
-	maxTime := flag.Int64("max-time", 5000, "total virtual-time limit per seed")
-	maxEvents := flag.Int("max-events", 100000, "total dequeued-event limit per seed")
-	quorum := flag.String("quorum", "", "comma-separated healthy replica IDs or matrix for all quorum and fault combinations")
-	permanent := flag.String("permanent-fault", "", "fault outside a named quorum: stopped (default), isolated, send-only, receive-only")
-	observe := flag.Int64("observe", 500, "quorum observation window in virtual ticks")
-	requestLimit := flag.Int64("request-limit", 200, "maximum request wait in quorum mode in virtual ticks")
-	catchUp := flag.Int64("catch-up-limit", 200, "virtual ticks allowed for the healthy quorum to catch up after observation")
-	probe := flag.String("probe", "", "three-replica send-only regression: stall or baseline")
-	out := flag.String("out", "campaign-traces", "directory for success and failure JSON journals")
-	replay := flag.String("replay", "", "replay one journal with this exact executable")
-	flag.Parse()
+type recordOptions struct {
+	seed         uint64
+	count        int
+	replicas     int
+	durable      bool
+	ops          int
+	faultUntil   int64
+	maxTime      int64
+	maxEvents    int
+	quorum       string
+	permanent    string
+	observe      int64
+	requestLimit int64
+	catchUp      int64
+	probe        string
+	out          string
+}
+
+func run(args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("vsr-campaign", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	var options recordOptions
+	flags.Uint64Var(&options.seed, "seed", 1, "first master seed (four independent streams are derived)")
+	flags.IntVar(&options.count, "seeds", 1, "number of consecutive seeds")
+	flags.IntVar(&options.replicas, "replicas", vsr.ReplicaCount, "number of replicas in the fixed group (odd, at least three)")
+	flags.BoolVar(&options.durable, "durable", false, "use a separate synced disk log for each replica and reopen it on restart")
+	flags.IntVar(&options.ops, "operations", 20, "logical operations per seed in full-heal mode, or during the quorum fault prefix")
+	flags.Int64Var(&options.faultUntil, "fault-until", 200, "virtual time when the random fault phase ends")
+	flags.Int64Var(&options.maxTime, "max-time", 5000, "total virtual-time limit per seed")
+	flags.IntVar(&options.maxEvents, "max-events", 100000, "total dequeued-event limit per seed")
+	flags.StringVar(&options.quorum, "quorum", "", "comma-separated healthy replica IDs or matrix for all quorum and fault combinations")
+	flags.StringVar(&options.permanent, "permanent-fault", "", "fault outside a named quorum: stopped (default), isolated, send-only, receive-only")
+	flags.Int64Var(&options.observe, "observe", 500, "quorum observation window in virtual ticks")
+	flags.Int64Var(&options.requestLimit, "request-limit", 200, "maximum request wait in quorum mode in virtual ticks")
+	flags.Int64Var(&options.catchUp, "catch-up-limit", 200, "virtual ticks allowed for the healthy quorum to catch up after observation")
+	flags.StringVar(&options.probe, "probe", "", "three-replica send-only regression: stall or baseline")
+	flags.StringVar(&options.out, "out", "campaign-traces", "directory for success and failure JSON journals")
+	replay := flags.String("replay", "", "replay one journal with this exact executable")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
 	build, err := buildIdentity()
 	if err != nil {
 		return err
 	}
 	if *replay != "" {
-		f, err := os.Open(*replay)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		var trace campaign.Trace
-		decoder := json.NewDecoder(f)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&trace); err != nil {
-			return err
-		}
-		var extra any
-		if err := decoder.Decode(&extra); err != io.EOF {
-			return fmt.Errorf("invalid trailing trace data")
-		}
-		result, err := campaign.Replay(&trace, build)
-		if err != nil {
-			if result != nil && trace.Failure == err.Error() {
-				fmt.Printf("replay identical: reproduced failure time=%d events=%d digest=%s\n", result.Result.Time, result.Result.Events, result.Result.TraceSHA256)
-			}
-			return err
-		}
-		fmt.Printf("replay identical: completed=%d events=%d time=%d digest=%s\n", result.Result.Completed, result.Result.Events, result.Result.Time, result.Result.TraceSHA256)
-		return nil
+		return replayTrace(*replay, build, stdout)
 	}
-	if *count < 1 || uint64(*count-1) > ^uint64(0)-*seed {
+	return recordCampaigns(options, build, stdout, stderr)
+}
+
+func replayTrace(path string, build campaign.Build, stdout io.Writer) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var trace campaign.Trace
+	decoder := json.NewDecoder(f)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&trace); err != nil {
+		return fmt.Errorf("decode trace %q: %w", path, err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("invalid trailing trace data")
+	}
+	result, err := campaign.Replay(&trace, build)
+	if err != nil {
+		if result != nil && trace.Failure == err.Error() {
+			fmt.Fprintf(stdout, "replay identical: reproduced failure time=%d events=%d digest=%s\n", result.Result.Time, result.Result.Events, result.Result.TraceSHA256)
+		}
+		return err
+	}
+	fmt.Fprintf(stdout, "replay identical: completed=%d events=%d time=%d digest=%s\n", result.Result.Completed, result.Result.Events, result.Result.Time, result.Result.TraceSHA256)
+	return nil
+}
+
+func recordCampaigns(options recordOptions, build campaign.Build, stdout, stderr io.Writer) error {
+	if options.count < 1 || uint64(options.count-1) > ^uint64(0)-options.seed {
 		return fmt.Errorf("invalid seed range")
 	}
-	if *probe != "" && (*quorum != "" || *permanent != "" || (*probe != "stall" && *probe != "baseline")) {
+	if options.probe != "" && (options.quorum != "" || options.permanent != "" || (options.probe != "stall" && options.probe != "baseline")) {
 		return fmt.Errorf("use -probe stall or -probe baseline by itself")
 	}
-	membership, err := vsr.NewMembership(*replicas)
+	membership, err := vsr.NewMembership(options.replicas)
 	if err != nil {
 		return err
 	}
-	if *probe != "" && *replicas != vsr.ReplicaCount {
+	if options.probe != "" && options.replicas != vsr.ReplicaCount {
 		return fmt.Errorf("the fixed probe requires three replicas")
 	}
-	cases, err := quorumCases(membership, *quorum, *permanent)
+	cases, err := quorumCases(membership, options.quorum, options.permanent)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(*out, 0755); err != nil {
+	if err := os.MkdirAll(options.out, 0o700); err != nil {
 		return err
 	}
 	totalEvents, passed, failed, ineligible := 0, 0, 0, 0
-	for n := 0; n < *count; n++ {
-		current := *seed + uint64(n)
+	for n := 0; n < options.count; n++ {
+		current := options.seed + uint64(n)
 		for _, scenario := range cases {
 			config := campaign.Default(current)
-			config.Replicas = *replicas
-			config.Operations, config.FaultUntil = *ops, sim.Time(*faultUntil)
+			config.Replicas = options.replicas
+			config.Operations, config.FaultUntil = options.ops, sim.Time(options.faultUntil)
 			name := fmt.Sprintf("seed-%d", current)
-			if *probe != "" {
-				config = campaign.StallProbe(current, *probe == "baseline")
-				name += "-probe-" + *probe
-			} else if *quorum != "" {
-				scenario.Observe, scenario.RequestLimit, scenario.CatchUpLimit = sim.Time(*observe), sim.Time(*requestLimit), sim.Time(*catchUp)
+			if options.probe != "" {
+				config = campaign.StallProbe(current, options.probe == "baseline")
+				name += "-probe-" + options.probe
+			} else if options.quorum != "" {
+				scenario.Observe, scenario.RequestLimit, scenario.CatchUpLimit = sim.Time(options.observe), sim.Time(options.requestLimit), sim.Time(options.catchUp)
 				config.Quorum = &scenario
 				name += fmt.Sprintf("%s-%s", quorumName(scenario.Healthy), scenario.Fault)
 			}
-			config.Durable = *durable
-			if *replicas != vsr.ReplicaCount {
-				name += fmt.Sprintf("-replicas-%d", *replicas)
+			config.Durable = options.durable
+			if options.replicas != vsr.ReplicaCount {
+				name += fmt.Sprintf("-replicas-%d", options.replicas)
 			}
-			if *durable {
+			if options.durable {
 				name += "-durable"
 			}
-			config.MaxTime, config.MaxEvents = sim.Time(*maxTime), *maxEvents
+			config.MaxTime, config.MaxEvents = sim.Time(options.maxTime), options.maxEvents
 			trace, runErr := campaign.Run(config, build)
 			if trace == nil {
 				return runErr
 			}
-			path := filepath.Join(*out, name+".json")
+			path := filepath.Join(options.out, name+".json")
 			if err := writeTrace(path, trace); err != nil {
 				return err
 			}
 			totalEvents += trace.Result.Events
 			if runErr != nil {
 				failure := fmt.Errorf("%s: %w; replay with -replay \"%s\"", name, runErr, path)
-				if *quorum != "matrix" {
+				if options.quorum != "matrix" {
 					return failure
 				}
 				if errors.Is(runErr, campaign.ErrQuorumUnavailable) {
@@ -188,24 +203,24 @@ func run() error {
 				} else {
 					failed++
 				}
-				fmt.Fprintln(os.Stderr, failure)
+				fmt.Fprintln(stderr, failure)
 				continue
 			}
 			passed++
 			if config.Quorum == nil {
-				fmt.Printf("seed=%d completed=%d/%d events=%d time=%d digest=%s trace=%s\n", current, trace.Result.Completed, config.Operations, trace.Result.Events, trace.Result.Time, trace.Result.TraceSHA256, path)
+				fmt.Fprintf(stdout, "seed=%d completed=%d/%d events=%d time=%d digest=%s trace=%s\n", current, trace.Result.Completed, config.Operations, trace.Result.Events, trace.Result.Time, trace.Result.TraceSHA256, path)
 			} else {
-				fmt.Printf("%s completed=%d fresh=%d longest-wait=%d events=%d time=%d digest=%s trace=%s\n", name, trace.Result.Completed, trace.Result.Quorum.FreshCompleted, trace.Result.Quorum.LongestWait, trace.Result.Events, trace.Result.Time, trace.Result.TraceSHA256, path)
+				fmt.Fprintf(stdout, "%s completed=%d fresh=%d longest-wait=%d events=%d time=%d digest=%s trace=%s\n", name, trace.Result.Completed, trace.Result.Quorum.FreshCompleted, trace.Result.Quorum.LongestWait, trace.Result.Events, trace.Result.Time, trace.Result.TraceSHA256, path)
 			}
 		}
 	}
-	if *quorum != "" || *probe != "" {
-		fmt.Printf("quorum campaign: passed=%d failed=%d ineligible=%d events=%d\n", passed, failed, ineligible, totalEvents)
+	if options.quorum != "" || options.probe != "" {
+		fmt.Fprintf(stdout, "quorum campaign: passed=%d failed=%d ineligible=%d events=%d\n", passed, failed, ineligible, totalEvents)
 		if failed+ineligible != 0 {
 			return fmt.Errorf("quorum campaign did not pass every case")
 		}
 	} else {
-		fmt.Printf("campaign passed: seeds=%d operations/seed=%d events=%d fault-until=%d max-time=%d max-events=%d\n", *count, *ops, totalEvents, *faultUntil, *maxTime, *maxEvents)
+		fmt.Fprintf(stdout, "campaign passed: seeds=%d operations/seed=%d events=%d fault-until=%d max-time=%d max-events=%d\n", options.count, options.ops, totalEvents, options.faultUntil, options.maxTime, options.maxEvents)
 	}
 	return nil
 }
@@ -251,9 +266,17 @@ func quorumCases(membership vsr.Membership, healthy, fault string) ([]campaign.Q
 }
 
 func writeTrace(path string, trace *campaign.Trace) error {
-	data, err := json.MarshalIndent(trace, "", "  ")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("trace %q already exists; choose a new output directory: %w", path, err)
+	}
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0644)
+	encoder := json.NewEncoder(file)
+	encoder.SetIndent("", "  ")
+	if err := errors.Join(encoder.Encode(trace), file.Close()); err != nil {
+		return fmt.Errorf("write trace %q: %w", path, errors.Join(err, os.Remove(path)))
+	}
+	return nil
 }

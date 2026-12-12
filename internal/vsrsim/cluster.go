@@ -9,6 +9,7 @@ import (
 
 	"go-vsr/internal/checker"
 	"go-vsr/internal/client"
+	"go-vsr/internal/kv"
 	"go-vsr/internal/sim"
 	"go-vsr/internal/vsr"
 )
@@ -93,16 +94,28 @@ func (c *Cluster) Replace(id int, replica *vsr.Replica) {
 
 // CheckState compares replicas at the same applied position.
 func (c *Cluster) CheckState() error {
+	type reference struct {
+		id       int
+		snapshot []kv.Entry
+	}
+	byPosition := make(map[uint64]reference, len(c.Replicas))
 	for id, replica := range c.Replicas {
 		state := replica.State()
 		if state.Applied > state.Commit || state.Commit > state.Op {
 			return fmt.Errorf("invalid counters r%d", id)
 		}
-		for peer := id + 1; peer < len(c.Replicas); peer++ {
-			other := c.Replicas[peer]
-			if state.Applied == other.State().Applied && !slices.Equal(replica.Snapshot(), other.Snapshot()) {
-				return fmt.Errorf("state disagreement at equal applied positions r%d/r%d", id, peer)
-			}
+		first, exists := byPosition[state.Applied]
+		if !exists {
+			byPosition[state.Applied] = reference{id: id}
+			continue
+		}
+		// Snapshot the reference only when another replica reaches its position.
+		if first.snapshot == nil {
+			first.snapshot = c.Replicas[first.id].Snapshot()
+			byPosition[state.Applied] = first
+		}
+		if !slices.Equal(first.snapshot, replica.Snapshot()) {
+			return fmt.Errorf("state disagreement at equal applied positions r%d/r%d", first.id, id)
 		}
 	}
 	return nil

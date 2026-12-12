@@ -57,70 +57,12 @@ func execute(config Config, build Build, expected *Trace) (*Trace, error) {
 	}
 	defer h.close()
 	// Control events share the same deterministic queue as protocol boundaries.
-	h.Runner.Register("faults", func(e sim.Event) {
-		h.j.observe("boundary", e.Time, e)
-		if h.j.err != nil {
-			return
-		}
-		if e.Time >= config.FaultUntil {
-			if h.quorum == nil {
-				h.heal()
-			} else {
-				h.freezeQuorum()
-			}
-			return
-		}
-		h.fault()
-		h.Runner.Arm("faults", "control", min(sim.Time(20), config.FaultUntil-e.Time))
-	})
+	h.Runner.Register("faults", h.controlFaults)
 	h.Runner.Arm("faults", "control", min(sim.Time(20), config.FaultUntil))
-	func() {
-		// Preserve a diagnostic journal even when a core invariant panics.
-		defer func() {
-			if failure := recover(); failure != nil {
-				h.err = fmt.Errorf("panic: %v", failure)
-			}
-		}()
-		for h.err == nil && h.j.err == nil {
-			if h.quorum == nil && h.shouldStart() {
-				h.start()
-			}
-			next, queued := h.Runner.NextTime()
-			if (h.healed && h.converged()) || (h.quorum != nil && next > h.Runner.Now() && h.checkQuorumProgress()) {
-				trace.Result.Complete = true
-				break
-			}
-			if h.err != nil {
-				break
-			}
-			timeExhausted := h.Runner.Now() >= config.MaxTime
-			if h.quorum != nil {
-				timeExhausted = next > config.MaxTime
-			}
-			if !queued || h.events >= config.MaxEvents || timeExhausted {
-				h.err = fmt.Errorf("incomplete campaign: phase=%s started=%d completed=%d events=%d time=%d", h.phase(), h.started, h.completed, h.events, h.Runner.Now())
-				break
-			}
-			if h.quorum != nil && h.shouldStart() {
-				h.start()
-			}
-			if h.err != nil || h.j.err != nil {
-				break
-			}
-			h.Runner.Run(1)
-			h.events++
-		}
-	}()
+	trace.Result.Complete = h.runEvents()
 	trace.Result.Started, trace.Result.Completed, trace.Result.Events = h.started, h.completed, h.events
 	trace.Result.Time, trace.Result.TraceSHA256 = h.Runner.Now(), h.Runner.Digest()
-	trace.Result.Quorum = h.quorum
-	if h.quorum != nil && h.quorum.Eligible {
-		h.quorum.FreshCompleted = max(0, h.completed-h.quorum.StartedAtTransition)
-		if h.Client.Pending() {
-			h.quorum.PendingRequest = h.started
-			h.quorum.LongestWait = max(h.quorum.LongestWait, h.quorumWait())
-		}
-	}
+	trace.Result.Quorum = h.quorumResult()
 	trace.Result.States = make([]vsr.Counters, size)
 	trace.Result.Snapshots = make([][]kv.Entry, size)
 	for id, r := range h.Replicas {
@@ -137,6 +79,64 @@ func execute(config Config, build Build, expected *Trace) (*Trace, error) {
 		h.err = fmt.Errorf("replay divergence at final result or journal length")
 	}
 	return trace, h.err
+}
+
+func (h *host) controlFaults(e sim.Event) {
+	h.j.observe("boundary", e.Time, e)
+	if h.j.err != nil {
+		return
+	}
+	if e.Time < h.config.FaultUntil {
+		h.fault()
+		h.Runner.Arm("faults", "control", min(sim.Time(20), h.config.FaultUntil-e.Time))
+		return
+	}
+	if h.quorum != nil {
+		h.freezeQuorum()
+		return
+	}
+	h.heal()
+}
+
+func (h *host) runEvents() bool {
+	// Preserve a diagnostic journal even when a core invariant panics.
+	defer func() {
+		if failure := recover(); failure != nil {
+			h.err = fmt.Errorf("panic: %v", failure)
+		}
+	}()
+	quorumMode := h.quorum != nil
+	for h.err == nil && h.j.err == nil {
+		if !quorumMode && h.shouldStart() {
+			h.start()
+		}
+		next, queued := h.Runner.NextTime()
+		now := h.Runner.Now()
+		if (h.healed && h.converged()) || (quorumMode && next > now && h.checkQuorumProgress()) {
+			return true
+		}
+		if h.err != nil {
+			return false
+		}
+		// Quorum mode processes every event at its final tick before judging deadlines.
+		timeExhausted := now >= h.config.MaxTime
+		if quorumMode {
+			timeExhausted = next > h.config.MaxTime
+		}
+		if !queued || h.events >= h.config.MaxEvents || timeExhausted {
+			h.err = fmt.Errorf("incomplete campaign: phase=%s started=%d completed=%d events=%d time=%d", h.phase(), h.started, h.completed, h.events, now)
+			return false
+		}
+		if quorumMode && h.shouldStart() {
+			h.start()
+		}
+		if h.err != nil || h.j.err != nil {
+			return false
+		}
+		h.Runner.Run(1)
+		h.events++
+	}
+	return false
 }
 
 func newHost(config Config, membership vsr.Membership, journalDir string, journal journal) (*host, error) {
@@ -192,13 +192,7 @@ func (h *host) shouldStart() bool {
 	if h.quorum == nil {
 		return h.started < h.config.Operations
 	}
-	if h.config.Quorum.Probe && h.Runner.Now() < probeRequestTime {
-		return false
-	}
-	if !h.quorum.Eligible {
-		return h.Runner.Now() < h.config.FaultUntil && h.started < h.config.Operations
-	}
-	return h.Runner.Now() < h.quorum.ObservationEnd
+	return h.quorumCanStart()
 }
 
 func (h *host) start() {
@@ -252,12 +246,7 @@ func (h *host) deliver(id int, e sim.Event) {
 		}
 		h.completed++
 		h.lastCompletion = h.Runner.Now()
-		if h.quorum != nil && h.quorum.Eligible {
-			h.quorum.LongestWait = max(h.quorum.LongestWait, h.quorumWait())
-			if h.completed == h.quorum.StartedAtTransition+1 {
-				h.quorum.FirstFreshReply = h.Runner.Now()
-			}
-		}
+		h.recordQuorumReply()
 	}
 	h.check()
 }

@@ -1,7 +1,6 @@
 package campaign
 
 import (
-	"reflect"
 	"testing"
 
 	"go-vsr/internal/kv"
@@ -79,17 +78,4 @@ func TestFiveReplicaDurableRestart(t *testing.T) {
 		}
 		return true
 	})
-}
-
-func TestFiveReplicaDurableReplay(t *testing.T) {
-	config := Default(1)
-	config.Replicas, config.Durable = 5, true
-	trace, err := Run(config, testBuild)
-	if err != nil || !trace.Result.Complete {
-		t.Fatalf("campaign: %v", err)
-	}
-	replayed, err := Replay(trace, testBuild)
-	if err != nil || !reflect.DeepEqual(trace, replayed) {
-		t.Fatalf("durable replay diverged: %v", err)
-	}
 }

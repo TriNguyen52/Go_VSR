@@ -160,19 +160,26 @@ func TestIdleCommitRepairsLoss(t *testing.T) {
 	}
 }
 
+// stopPrimaryBeforeReply leaves the request prepared on both backups. The
+// committed case lets the primary commit it, but drops the client's reply.
+func stopPrimaryBeforeReply(t *testing.T, c *retryCluster, committed bool) {
+	t.Helper()
+	c.drop = func(m vsr.Message) bool {
+		return m.Kind == vsr.Reply || (!committed && m.Kind == vsr.PrepareOK)
+	}
+	c.start(t, commands[1])
+	until(t, c, func() bool {
+		return c.Replicas[1].State().Op == 1 && c.Replicas[2].State().Op == 1 &&
+			(!committed || c.Replicas[0].State().Commit == 1)
+	})
+	c.crash(t, 0)
+}
+
 func TestAutomaticFailoverAmbiguousOutcome(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		t.Run(fmt.Sprint(committed), func(t *testing.T) {
 			c := automaticCluster(t)
-			c.drop = func(m vsr.Message) bool {
-				return m.Kind == vsr.Reply || (!committed && m.Kind == vsr.PrepareOK)
-			}
-			c.start(t, commands[1])
-			until(t, c, func() bool {
-				return c.Replicas[1].State().Op == 1 && c.Replicas[2].State().Op == 1 &&
-					(!committed || c.Replicas[0].State().Commit == 1)
-			})
-			c.Stopped[0] = true // No restart; queued packets may still arrive.
+			stopPrimaryBeforeReply(t, c, committed)
 			c.drop = nil
 			until(t, c, func() bool {
 				return !c.Client.Pending() && c.Replicas[1].State().Applied == 1 && c.Replicas[2].State().Applied == 1

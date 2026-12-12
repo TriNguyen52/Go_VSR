@@ -41,8 +41,7 @@ func CreateReplica(path string, membership Membership, id int) (*Replica, error)
 	}
 	r.disk = &diskLog{file: file}
 	if err := r.persist(); err != nil {
-		file.Close()
-		return nil, err
+		return nil, errors.Join(err, file.Close(), os.Remove(path))
 	}
 	return r, nil
 }
@@ -84,18 +83,10 @@ func (r *Replica) restore(file *os.File) ([]Effect, error) {
 			(offset == 0 && (record.View != 0 || record.Commit != 0 || len(record.Suffix) != 0)) {
 			return nil, errors.New("invalid journal history")
 		}
-		r.log = r.log[:record.Prefix]
-		var previous uint64
-		if len(r.log) > 0 {
-			previous = r.log[len(r.log)-1].requestID
+		if !orderedRequests(record.Suffix, lastRequestID(r.log[:record.Prefix])) {
+			return nil, errors.New("out-of-order journal request")
 		}
-		for _, e := range record.Suffix {
-			if e.RequestID <= previous {
-				return nil, errors.New("out-of-order journal request")
-			}
-			r.log = append(r.log, entry{requestID: e.RequestID, command: e.Command})
-			previous = e.RequestID
-		}
+		r.replaceLogSuffix(record.Prefix, record.Suffix)
 		view, lastNormal, commit = record.View, record.LastNormalView, record.Commit
 		offset, err = file.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -122,7 +113,7 @@ func (r *Replica) restore(file *os.File) ([]Effect, error) {
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return nil, err
 	}
-	r.state.View, r.state.Op = view, uint64(len(r.log))
+	r.state.View = view
 	r.lastNormalView = lastNormal
 	r.rebuildRecords()
 	var effects []Effect

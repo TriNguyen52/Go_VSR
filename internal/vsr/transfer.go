@@ -60,14 +60,14 @@ func (r *Replica) transfer(m Message) []Effect {
 			m.Op < max(r.state.Op, r.wantOp) || m.Commit < max(r.state.Commit, r.wantCommit) {
 			return nil
 		}
-		if m.Op-base != uint64(len(m.Entries)) || !orderedRequests(m.Entries) {
+		if m.Op-base != uint64(len(m.Entries)) || !orderedRequests(m.Entries, 0) {
 			return nil
 		}
 		// Check the overlap, including any prepares received since the fetch.
 		overlap := r.log[base:]
 		for i, e := range overlap {
 			incoming := m.Entries[i]
-			if incoming.RequestID != e.requestID || incoming.Command != e.command {
+			if !e.matches(incoming.RequestID, incoming.Command) {
 				panic("vsr: same-view state transfer conflicts with local history")
 			}
 		}
