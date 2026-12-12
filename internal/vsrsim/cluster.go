@@ -22,24 +22,35 @@ const (
 // Cluster owns the participants, local timers, and independent checker.
 type Cluster struct {
 	Runner   sim.Runner
-	Replicas [vsr.ReplicaCount]*vsr.Replica
+	Replicas []*vsr.Replica
 	Client   client.Client
 	Checker  checker.Checker
-	Stopped  [vsr.ReplicaCount]bool
+	Stopped  []bool
 
-	clock [vsr.ReplicaCount]sim.TimerToken
-	retry [vsr.ClientEndpoint + 1]sim.TimerToken
-	input [vsr.ClientEndpoint + 1]vsr.Message
+	membership vsr.Membership
+	clock      []sim.TimerToken
+	retry      []sim.TimerToken
+	input      []vsr.Message
 }
 
 func Endpoint(id int) sim.Endpoint { return sim.Endpoint(strconv.Itoa(id)) }
 
 func New(deliver func(int, sim.Event)) *Cluster {
-	c := new(Cluster)
-	for id := range c.Replicas {
-		c.Replicas[id] = vsr.New(id)
+	return NewCluster(vsr.Membership{}, deliver)
+}
+
+func NewCluster(membership vsr.Membership, deliver func(int, sim.Event)) *Cluster {
+	size, endpoints := membership.Size(), membership.Client()+1
+	c := &Cluster{
+		membership: membership, Client: client.New(membership), Checker: checker.New(membership),
+		Replicas: make([]*vsr.Replica, size), Stopped: make([]bool, size),
+		clock: make([]sim.TimerToken, size), retry: make([]sim.TimerToken, endpoints),
+		input: make([]vsr.Message, endpoints),
 	}
-	for id := 0; id <= vsr.ClientEndpoint; id++ {
+	for id := range c.Replicas {
+		c.Replicas[id] = vsr.NewReplica(membership, id)
+	}
+	for id := range endpoints {
 		c.Runner.Register(Endpoint(id), func(e sim.Event) { deliver(id, e) })
 	}
 	return c
@@ -55,21 +66,29 @@ func (c *Cluster) ArmClock(id int) {
 	c.clock[id] = c.Runner.Arm(Endpoint(id), "clock", ClockInterval)
 }
 
-// Crash cancels local timers. Already-scheduled network traffic can still arrive.
-func (c *Cluster) Crash(id int) {
+// Crash closes the journal and cancels local timers. Already-scheduled
+// network traffic can still arrive.
+func (c *Cluster) Crash(id int) error {
+	err := c.Replicas[id].Close()
 	c.Stopped[id] = true
 	c.Runner.Cancel(Endpoint(id), c.retry[id])
 	c.Runner.Cancel(Endpoint(id), c.clock[id])
+	return err
 }
 
-// Restart replaces the replica and resets only its local checker progress.
+// Restart replaces a volatile replica with an empty, non-voting replica.
 func (c *Cluster) Restart(id int, nonce uint64) []vsr.Effect {
-	replica, effects := vsr.NewRecovering(id, nonce)
+	replica, effects := vsr.NewRecoveringReplica(c.membership, id, nonce)
+	c.Replace(id, replica)
+	return effects
+}
+
+// Replace installs a restarted replica and resets its local checker progress.
+func (c *Cluster) Replace(id int, replica *vsr.Replica) {
 	c.Replicas[id] = replica
 	c.Checker.Restart(id)
 	c.Stopped[id] = false
 	c.ArmClock(id)
-	return effects
 }
 
 // CheckState compares replicas at the same applied position.
@@ -79,7 +98,7 @@ func (c *Cluster) CheckState() error {
 		if state.Applied > state.Commit || state.Commit > state.Op {
 			return fmt.Errorf("invalid counters r%d", id)
 		}
-		for peer := id + 1; peer < vsr.ReplicaCount; peer++ {
+		for peer := id + 1; peer < len(c.Replicas); peer++ {
 			other := c.Replicas[peer]
 			if state.Applied == other.State().Applied && !slices.Equal(replica.Snapshot(), other.Snapshot()) {
 				return fmt.Errorf("state disagreement at equal applied positions r%d/r%d", id, peer)
@@ -89,23 +108,31 @@ func (c *Cluster) CheckState() error {
 	return nil
 }
 
-// Step delivers a network message or local timer. Callers rearm clocks after
-// handling the returned effects, which preserves the order of queued events.
-func (c *Cluster) Step(id int, e sim.Event) (vsr.Message, []vsr.Effect, error) {
+// Step delivers a message or local timer. If accept is provided, it may drop
+// network messages before they reach the endpoint, including a stopped replica.
+// Callers rearm clocks after handling the returned effects to preserve order.
+func (c *Cluster) Step(id int, e sim.Event, accept func(vsr.Message) bool) (vsr.Message, []vsr.Effect, error) {
 	var m vsr.Message
 	if e.Kind == sim.Timeout {
 		if e.Timer.Name == "clock" {
-			return m, c.Replicas[id].AdvanceTime(), nil
+			effects, err := c.Replicas[id].Tick()
+			return m, effects, err
 		}
 		// Runner delivers only the current timer generation.
 		m = c.input[id]
-	} else if err := json.Unmarshal(e.Payload, &m); err != nil {
-		return m, nil, err
+	} else {
+		if err := json.Unmarshal(e.Payload, &m); err != nil {
+			return m, nil, err
+		}
+		if (accept != nil && !accept(m)) || (c.membership.Contains(id) && c.Stopped[id]) {
+			return m, nil, nil
+		}
 	}
-	if id == vsr.ClientEndpoint {
+	if id == c.membership.Client() {
 		return m, c.Client.Step(m), nil
 	}
-	return m, c.Replicas[id].Step(m), nil
+	effects, err := c.Replicas[id].Process(m)
+	return m, effects, err
 }
 
 // Apply handles a single effect so callers can record effects in delivery order.
@@ -115,7 +142,7 @@ func (c *Cluster) Apply(owner int, effect vsr.Effect, send func(vsr.Message) err
 		return send(effect.Message)
 	case vsr.ArmEffect:
 		delay := ReplicaRetry
-		if owner == vsr.ClientEndpoint {
+		if owner == c.membership.Client() {
 			delay = ClientRetry
 		}
 		c.input[owner] = effect.Message

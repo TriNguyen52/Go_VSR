@@ -48,7 +48,7 @@ func (c *retryCluster) deliver(t *testing.T, id int, e sim.Event) {
 	if id < vsr.ReplicaCount && c.Stopped[id] {
 		return
 	}
-	m, effects, err := c.Step(id, e)
+	m, effects, err := c.Step(id, e, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +181,23 @@ func TestLostReplyDemo(t *testing.T) {
 }
 
 func TestRetryWithoutQuorumIsIncomplete(t *testing.T) {
+	c := automaticCluster(t)
+	c.drop = func(m vsr.Message) bool {
+		return m.From == 1 || m.From == 2 || m.To == 1 || m.To == 2
+	}
+	c.start(t, commands[1])
+	until(t, c, func() bool { return c.Runner.Now() >= 250 })
+	if !c.Client.Pending() {
+		t.Fatal("client finished without a quorum")
+	}
+	for id, replica := range c.Replicas {
+		if state := replica.State(); state.Commit != 0 || state.Applied != 0 {
+			t.Fatalf("replica %d committed without a quorum: %+v", id, state)
+		}
+	}
+}
+
+func TestLostPrepareAcksLeaveRequestPending(t *testing.T) {
 	c := newRetryCluster(t, func(m vsr.Message) bool { return m.Kind == vsr.PrepareOK })
 	c.start(t, commands[1])
 	if result := c.Runner.Run(100); result.Complete || !c.Client.Pending() || c.Replicas[0].State().Applied != 0 {

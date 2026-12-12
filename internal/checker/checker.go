@@ -26,7 +26,18 @@ type Checker struct {
 	history         []commitment
 	committedValues map[string]int64
 	positions       map[uint64]uint64 // Request identity -> unique committed position.
-	replicas        [vsr.ReplicaCount]progress
+	membership      vsr.Membership
+	replicas        []progress
+}
+
+// New creates a checker for a configured group. The zero value checks the default group.
+func New(membership vsr.Membership) Checker { return Checker{membership: membership} }
+
+func (c *Checker) progress(id int) *progress {
+	if c.replicas == nil {
+		c.replicas = make([]progress, c.membership.Size())
+	}
+	return &c.replicas[id]
 }
 
 // CheckReply validates the client's result against independently evaluated
@@ -45,10 +56,10 @@ func (c *Checker) CheckReply(m vsr.Message) error {
 // Restart forgets only a crashed process's local progress, retaining global
 // committed history so reconstruction is still checked against prior results.
 func (c *Checker) Restart(id int) {
-	if id < 0 || id >= vsr.ReplicaCount {
+	if !c.membership.Contains(id) {
 		panic("checker: invalid replica")
 	}
-	c.replicas[id] = progress{}
+	*c.progress(id) = progress{}
 }
 
 // Observe checks one commit or execution reported by a replica.
@@ -57,11 +68,11 @@ func (c *Checker) Observe(o vsr.Observation) error {
 	if o.Kind == vsr.Selected || o.Kind == vsr.Installed {
 		return c.view(o)
 	}
-	if o.Replica < 0 || o.Replica >= vsr.ReplicaCount ||
+	if !c.membership.Contains(o.Replica) ||
 		o.State.Applied > o.State.Commit || o.State.Commit > o.State.Op || o.Index == 0 || o.RequestID == 0 {
 		return fmt.Errorf("invalid observation: %+v", o)
 	}
-	p := &c.replicas[o.Replica]
+	p := c.progress(o.Replica)
 	switch o.Kind {
 	case vsr.Committed:
 		if o.Index != p.commit+1 || o.State.Commit != o.Index || o.State.Applied != p.applied {

@@ -13,7 +13,7 @@ import (
 	"go-vsr/internal/vsrsim"
 )
 
-const Version = "vsr-campaign-1"
+const Version = "vsr-campaign-3"
 
 const healedDelay sim.Time = 1
 
@@ -46,14 +46,24 @@ func SeedsFrom(seed uint64) Seeds {
 // Initial membership, view, empty stores, timer cadence and delay rules are
 // fixed by Version. All variable workload and execution limits are explicit.
 type Config struct {
+	Durable             bool `json:",omitempty"`
+	Replicas            int  `json:",omitempty"`
 	Seeds               Seeds
 	Operations          int
 	FaultUntil, MaxTime sim.Time
 	MaxEvents           int
+	Quorum              *QuorumConfig `json:",omitempty"`
 }
 
 func Default(seed uint64) Config {
 	return Config{Seeds: SeedsFrom(seed), Operations: 20, FaultUntil: 200, MaxTime: 5000, MaxEvents: 100000}
+}
+
+func (c Config) membership() (vsr.Membership, error) {
+	if c.Replicas == 0 {
+		return vsr.Membership{}, nil
+	}
+	return vsr.NewMembership(c.Replicas)
 }
 
 type Header struct {
@@ -65,15 +75,19 @@ type Header struct {
 
 // Initial records the fixed topology and empty volatile starting state.
 type Initial struct {
-	ReplicaIDs                                            [3]int
+	ReplicaIDs                                            []int
 	View                                                  uint64
 	Primary, Client                                       int
 	Empty                                                 bool
 	ClockInterval, ReplicaRetry, ClientRetry, HealedDelay sim.Time
 }
 
-func initialState() Initial {
-	return Initial{ReplicaIDs: [3]int{0, 1, 2}, Client: vsr.ClientEndpoint, Empty: true,
+func initialState(membership vsr.Membership) Initial {
+	ids := make([]int, membership.Size())
+	for id := range ids {
+		ids[id] = id
+	}
+	return Initial{ReplicaIDs: ids, Client: membership.Client(), Empty: true,
 		ClockInterval: vsrsim.ClockInterval, ReplicaRetry: vsrsim.ReplicaRetry, ClientRetry: vsrsim.ClientRetry, HealedDelay: healedDelay}
 }
 
@@ -89,9 +103,10 @@ type Result struct {
 	Complete                   bool
 	Started, Completed, Events int
 	Time                       sim.Time
-	States                     [3]vsr.Counters
-	Snapshots                  [3][]kv.Entry
+	States                     []vsr.Counters
+	Snapshots                  [][]kv.Entry
 	TraceSHA256                string
+	Quorum                     *QuorumResult `json:",omitempty"`
 }
 
 type Trace struct {
@@ -165,8 +180,15 @@ func (j *journal) decide(kind string, at sim.Time, target any, generate func()) 
 func Run(config Config, build Build) (*Trace, error) { return execute(config, build, nil) }
 
 func Replay(trace *Trace, build Build) (*Trace, error) {
-	if trace == nil || trace.Header.Version != Version || trace.Header.Build != build || trace.Header.Initial != initialState() {
+	if trace == nil || trace.Header.Version != Version || trace.Header.Build != build {
 		return nil, fmt.Errorf("replay divergence: incompatible simulator version or build")
+	}
+	membership, err := trace.Header.Config.membership()
+	if err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(trace.Header.Initial, initialState(membership)) {
+		return nil, fmt.Errorf("replay divergence: invalid initial state")
 	}
 	return execute(trace.Header.Config, build, trace)
 }
