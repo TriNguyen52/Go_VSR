@@ -11,12 +11,15 @@ import (
 
 // Client owns a stable endpoint and increase request numbers. The zero value
 type Client struct {
-	number   uint64
-	pending  bool
-	request  vsr.Message
-	response vsr.Message
-	view     uint64
+	membership vsr.Membership
+	number     uint64
+	pending    bool
+	request    vsr.Message
+	response   vsr.Message
+	view       uint64
 }
+
+func New(membership vsr.Membership) Client { return Client{membership: membership} }
 
 func (c *Client) Pending() bool         { return c.pending }
 func (c *Client) Response() vsr.Message { return c.response }
@@ -32,14 +35,14 @@ func (c *Client) Start(command kv.Command) ([]vsr.Effect, error) {
 	c.number++
 	c.pending = true
 	c.response = vsr.Message{}
-	c.request = vsr.Message{Kind: vsr.Request, From: vsr.ClientEndpoint, To: int(c.view % vsr.ReplicaCount), View: c.view, RequestID: c.number, Command: command}
+	c.request = vsr.Message{Kind: vsr.Request, From: c.membership.Client(), To: c.membership.Primary(c.view), View: c.view, RequestID: c.number, Command: command}
 	return c.send(false), nil
 }
 
 func (c *Client) send(retry bool) []vsr.Effect {
 	effects := []vsr.Effect{{Kind: vsr.SendEffect, Message: c.request}}
 	if retry {
-		for id := 0; id < vsr.ReplicaCount; id++ {
+		for id := 0; id < c.membership.Size(); id++ {
 			if id == c.request.To {
 				continue
 			}
@@ -49,20 +52,20 @@ func (c *Client) send(retry bool) []vsr.Effect {
 		}
 	}
 	return append(effects, vsr.Effect{Kind: vsr.ArmEffect, Message: vsr.Message{
-		Kind: vsr.Retry, From: vsr.ClientEndpoint, To: vsr.ClientEndpoint, RequestID: c.number,
+		Kind: vsr.Retry, From: c.membership.Client(), To: c.membership.Client(), RequestID: c.number,
 	}})
 }
 
 // Step consumes a reply or a local retry timer. Old replies and callbacks cannot
 // finish or resend a newer request. Rejection is a protocol error, not a KV result.
 func (c *Client) Step(m vsr.Message) []vsr.Effect {
-	if !c.pending || m.To != vsr.ClientEndpoint || m.RequestID != c.number {
+	if !c.pending || m.To != c.membership.Client() || m.RequestID != c.number {
 		return nil
 	}
-	if m.Kind == vsr.Retry && m.From == vsr.ClientEndpoint {
+	if m.Kind == vsr.Retry && m.From == c.membership.Client() {
 		return c.send(true)
 	}
-	if m.From != int(m.View%vsr.ReplicaCount) || (m.Kind != vsr.Reply && m.Kind != vsr.Reject) {
+	if m.From != c.membership.Primary(m.View) || (m.Kind != vsr.Reply && m.Kind != vsr.Reject) {
 		return nil
 	}
 	if m.Kind == vsr.Reply && (m.Op == 0 || m.Commit < m.Op) {

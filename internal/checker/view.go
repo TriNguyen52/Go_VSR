@@ -8,15 +8,15 @@ import (
 )
 
 func (c *Checker) view(o vsr.Observation) error {
-	if o.Replica < 0 || o.Replica >= vsr.ReplicaCount || o.State.Op != uint64(len(o.Entries)) || o.State.Commit > o.State.Op {
+	if !c.membership.Contains(o.Replica) || o.State.Op != uint64(len(o.Entries)) || o.State.Commit > o.State.Op {
 		return fmt.Errorf("invalid view observation")
 	}
 	if o.Kind == vsr.Selected {
-		seen := [vsr.ReplicaCount]bool{}
+		seen := make([]bool, c.membership.Size())
 		winner := -1
 		var commit uint64
 		for i, m := range o.Reports {
-			if m.From < 0 || m.From >= vsr.ReplicaCount || seen[m.From] || m.View != o.State.View || m.LastNormalView >= m.View || m.Op != uint64(len(m.Entries)) || m.Commit > m.Op {
+			if !c.membership.Contains(m.From) || seen[m.From] || m.View != o.State.View || m.LastNormalView >= m.View || m.Op != uint64(len(m.Entries)) || m.Commit > m.Op {
 				return fmt.Errorf("invalid selection report")
 			}
 			seen[m.From] = true
@@ -25,7 +25,7 @@ func (c *Checker) view(o vsr.Observation) error {
 				winner = i
 			}
 		}
-		if len(o.Reports) < 2 || o.State.Commit != commit || !reflect.DeepEqual(o.Entries, o.Reports[winner].Entries) {
+		if len(o.Reports) < c.membership.Quorum() || o.State.Commit != commit || !reflect.DeepEqual(o.Entries, o.Reports[winner].Entries) {
 			return fmt.Errorf("incorrect history selection")
 		}
 	}

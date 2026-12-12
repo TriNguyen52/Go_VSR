@@ -3,6 +3,8 @@ package campaign
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 
@@ -14,22 +16,25 @@ import (
 )
 
 type host struct {
+	membership                         vsr.Membership
+	journalDir                         string
 	runner                             sim.Runner
-	replicas                           [3]*vsr.Replica
+	replicas                           []*vsr.Replica
 	client                             client.Client
 	checker                            checker.Checker
 	j                                  journal
 	config                             Config
 	workload, network, crashes, nonces stream
-	stopped                            [3]bool
-	incarnation                        [3]uint64
-	retryIncarnation                   [4]uint64
-	retry, clocks                      [4]sim.TimerToken
-	callbacks                          [4]vsr.Message
-	isolated                           int
+	stopped                            []bool
+	incarnation                        []uint64
+	retryIncarnation                   []uint64
+	retry, clocks                      []sim.TimerToken
+	callbacks                          []vsr.Message
+	blocked                            [][]bool
 	healed                             bool
 	started, completed, events         int
-	lastCompletion                     sim.Time
+	lastCompletion, requestStarted     sim.Time
+	quorum                             *QuorumResult
 	usedNonces                         map[uint64]bool
 	err                                error
 }
@@ -40,20 +45,30 @@ func execute(config Config, build Build, expected *Trace) (*Trace, error) {
 	if config.Operations < 1 || config.Operations > 100000 || config.FaultUntil < 0 || config.MaxTime <= config.FaultUntil || config.MaxEvents < 1 {
 		return nil, fmt.Errorf("invalid campaign limits")
 	}
-	trace := &Trace{Header: Header{Version: Version, Build: build, Config: config, Initial: initialState()}}
-	h := &host{config: config, isolated: -1, usedNonces: make(map[uint64]bool),
-		workload: stream(config.Seeds.Workload), network: stream(config.Seeds.Network),
-		crashes: stream(config.Seeds.Crashes), nonces: stream(config.Seeds.Nonces),
-		j: journal{trace: trace, expected: expected}}
-	for id := 0; id < 4; id++ {
-		if id < 3 {
-			h.replicas[id] = vsr.New(id)
-		}
-		h.runner.Register(endpoint(id), func(e sim.Event) { h.deliver(id, e) })
-		if id < 3 {
-			h.clocks[id] = h.runner.Arm(endpoint(id), "clock", clockInterval)
+	membership, err := config.membership()
+	if err != nil {
+		return nil, err
+	}
+	size := membership.Size()
+	if config.Quorum != nil {
+		if err := config.Quorum.validate(config, membership); err != nil {
+			return nil, err
 		}
 	}
+	trace := &Trace{Header: Header{Version: Version, Build: build, Config: config, Initial: initialState(membership)}}
+	var journalDir string
+	if config.Durable {
+		journalDir, err = os.MkdirTemp("", "vsr-campaign-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(journalDir)
+	}
+	h, err := newHost(config, membership, journalDir, journal{trace: trace, expected: expected})
+	if err != nil {
+		return nil, err
+	}
+	defer h.close()
 	// Control events share the same deterministic queue as protocol boundaries.
 	h.runner.Register("faults", func(e sim.Event) {
 		h.j.observe("boundary", e.Time, e)
@@ -61,7 +76,11 @@ func execute(config Config, build Build, expected *Trace) (*Trace, error) {
 			return
 		}
 		if e.Time >= config.FaultUntil {
-			h.heal()
+			if h.quorum == nil {
+				h.heal()
+			} else {
+				h.freezeQuorum()
+			}
 			return
 		}
 		h.fault()
@@ -76,15 +95,29 @@ func execute(config Config, build Build, expected *Trace) (*Trace, error) {
 			}
 		}()
 		for h.err == nil && h.j.err == nil {
-			if !h.client.Pending() && h.started < config.Operations {
+			if h.quorum == nil && h.shouldStart() {
 				h.start()
 			}
-			if h.healed && h.converged() {
+			next, queued := h.runner.NextTime()
+			if (h.healed && h.converged()) || (h.quorum != nil && next > h.runner.Now() && h.checkQuorumProgress()) {
 				trace.Result.Complete = true
 				break
 			}
-			if h.events >= config.MaxEvents || h.runner.Now() >= config.MaxTime {
+			if h.err != nil {
+				break
+			}
+			timeExhausted := h.runner.Now() >= config.MaxTime
+			if h.quorum != nil {
+				timeExhausted = next > config.MaxTime
+			}
+			if !queued || h.events >= config.MaxEvents || timeExhausted {
 				h.err = fmt.Errorf("incomplete campaign: phase=%s started=%d completed=%d events=%d time=%d", h.phase(), h.started, h.completed, h.events, h.runner.Now())
+				break
+			}
+			if h.quorum != nil && h.shouldStart() {
+				h.start()
+			}
+			if h.err != nil || h.j.err != nil {
 				break
 			}
 			h.runner.Run(1)
@@ -93,6 +126,16 @@ func execute(config Config, build Build, expected *Trace) (*Trace, error) {
 	}()
 	trace.Result.Started, trace.Result.Completed, trace.Result.Events = h.started, h.completed, h.events
 	trace.Result.Time, trace.Result.TraceSHA256 = h.runner.Now(), h.runner.Digest()
+	trace.Result.Quorum = h.quorum
+	if h.quorum != nil && h.quorum.Eligible {
+		h.quorum.FreshCompleted = max(0, h.completed-h.quorum.StartedAtTransition)
+		if h.client.Pending() {
+			h.quorum.PendingRequest = h.started
+			h.quorum.LongestWait = max(h.quorum.LongestWait, h.quorumWait())
+		}
+	}
+	trace.Result.States = make([]vsr.Counters, size)
+	trace.Result.Snapshots = make([][]kv.Entry, size)
 	for id, r := range h.replicas {
 		trace.Result.States[id], trace.Result.Snapshots[id] = r.State(), r.Snapshot()
 	}
@@ -109,16 +152,82 @@ func execute(config Config, build Build, expected *Trace) (*Trace, error) {
 	return trace, h.err
 }
 
+func newHost(config Config, membership vsr.Membership, journalDir string, journal journal) (*host, error) {
+	size, endpoints := membership.Size(), membership.Size()+1
+	h := &host{journalDir: journalDir, config: config, membership: membership, client: client.New(membership), checker: checker.New(membership),
+		replicas: make([]*vsr.Replica, size), stopped: make([]bool, size), incarnation: make([]uint64, size),
+		retryIncarnation: make([]uint64, endpoints), retry: make([]sim.TimerToken, endpoints),
+		clocks: make([]sim.TimerToken, size), callbacks: make([]vsr.Message, endpoints),
+		blocked: make([][]bool, endpoints), usedNonces: make(map[uint64]bool),
+		workload: stream(config.Seeds.Workload), network: stream(config.Seeds.Network),
+		crashes: stream(config.Seeds.Crashes), nonces: stream(config.Seeds.Nonces),
+		j: journal}
+	if config.Quorum != nil {
+		h.quorum = &QuorumResult{}
+	}
+	for id := range endpoints {
+		h.blocked[id] = make([]bool, endpoints)
+		if h.membership.Contains(id) {
+			if config.Durable {
+				replica, err := vsr.CreateReplica(h.journalPath(id), membership, id)
+				if err != nil {
+					h.close()
+					return nil, err
+				}
+				h.replicas[id] = replica
+			} else {
+				h.replicas[id] = vsr.NewReplica(membership, id)
+			}
+		}
+		h.runner.Register(endpoint(id), func(e sim.Event) { h.deliver(id, e) })
+		if h.membership.Contains(id) {
+			h.clocks[id] = h.runner.Arm(endpoint(id), "clock", clockInterval)
+		}
+	}
+	return h, nil
+}
+
+func (h *host) close() {
+	for _, replica := range h.replicas {
+		if replica != nil {
+			replica.Close()
+		}
+	}
+}
+
 func (h *host) phase() string {
+	if h.quorum != nil && h.quorum.Attempted {
+		return "quorum"
+	}
 	if h.healed {
 		return "healing"
 	}
 	return "faults"
 }
 
+func (h *host) shouldStart() bool {
+	if h.client.Pending() {
+		return false
+	}
+	if h.quorum == nil {
+		return h.started < h.config.Operations
+	}
+	if h.config.Quorum.Probe && h.runner.Now() < probeRequestTime {
+		return false
+	}
+	if !h.quorum.Eligible {
+		return h.runner.Now() < h.config.FaultUntil && h.started < h.config.Operations
+	}
+	return h.runner.Now() < h.quorum.ObservationEnd
+}
+
 func (h *host) start() {
 	var command kv.Command
 	h.j.decide("workload", h.runner.Now(), &command, func() {
+		if h.config.Quorum != nil && h.config.Quorum.Probe && h.started == 0 {
+			command = kv.Command{Op: kv.Add, Key: "x", Value: 1}
+			return
+		}
 		command = kv.Command{Op: kv.Operation(1 + h.workload.next()%3), Key: []string{"x", "y", "z"}[h.workload.next()%3], Value: int64(h.workload.next()%11) - 5}
 	})
 	if h.j.err != nil {
@@ -134,41 +243,65 @@ func (h *host) start() {
 		return
 	}
 	h.started++
-	h.effects(vsr.ClientEndpoint, out)
+	h.requestStarted = h.runner.Now()
+	h.effects(h.membership.Client(), out)
 }
 
 func (h *host) deliver(id int, e sim.Event) {
 	h.j.observe("boundary", e.Time, e)
-	if h.j.err != nil || h.err != nil || (id < 3 && h.stopped[id]) {
+	if h.j.err != nil || h.err != nil {
+		return
+	}
+	if h.membership.Contains(id) && h.stopped[id] && (h.quorum == nil || e.Kind != sim.Message) {
 		return
 	}
 	if e.Kind == sim.Timeout && e.Timer.Name == "clock" {
 		if e.Timer != h.clocks[id] {
 			return
 		}
-		h.effects(id, h.replicas[id].AdvanceTime())
+		out, err := h.replicas[id].Tick()
+		h.err = err
+		h.effects(id, out)
 		h.clocks[id] = h.runner.Arm(endpoint(id), "clock", clockInterval)
 	} else {
 		var m vsr.Message
 		if e.Kind == sim.Timeout {
-			if id < 3 && h.retryIncarnation[id] != h.incarnation[id] {
+			if h.membership.Contains(id) && h.retryIncarnation[id] != h.incarnation[id] {
 				return
 			}
 			m = h.callbacks[id]
 		} else if err := json.Unmarshal(e.Payload, &m); err != nil {
 			h.err = err
 			return
+		} else if h.quorum != nil && h.quorum.Eligible && h.blocked[m.From][m.To] {
+			// The permanent partition also drops pre-transition packets still in flight.
+			h.j.observe("blocked-delivery", e.Time, m)
+			return
 		}
-		if id == vsr.ClientEndpoint {
+		if h.membership.Contains(id) && h.stopped[id] {
+			return
+		}
+		if id == h.membership.Client() {
 			pending := h.client.Pending()
 			h.effects(id, h.client.Step(m))
 			if pending && !h.client.Pending() {
 				h.err = h.checker.CheckReply(h.client.Response())
+				if h.err != nil {
+					return
+				}
 				h.completed++
 				h.lastCompletion = h.runner.Now()
+				if h.quorum != nil && h.quorum.Eligible {
+					h.quorum.LongestWait = max(h.quorum.LongestWait, h.quorumWait())
+					if h.completed == h.quorum.StartedAtTransition+1 {
+						h.quorum.FirstFreshReply = h.runner.Now()
+					}
+				}
 			}
 		} else {
-			h.effects(id, h.replicas[id].Step(m))
+			out, err := h.replicas[id].Process(m)
+			h.err = err
+			h.effects(id, out)
 		}
 	}
 	h.check()
@@ -184,12 +317,14 @@ func (h *host) effects(owner int, effects []vsr.Effect) {
 		case vsr.SendEffect:
 			m := effect.Message
 			var delays []sim.Time
+			blocked := h.blocked[m.From][m.To]
+			reliable := h.healed || h.quorum != nil && h.quorum.Eligible
 			h.j.decide("network", h.runner.Now(), &delays, func() {
-				if !h.healed && (m.From == h.isolated || m.To == h.isolated || h.network.next()%5 == 0) {
+				if blocked || !reliable && h.network.next()%5 == 0 {
 					return
 				}
 				delays = []sim.Time{healedDelay}
-				if !h.healed {
+				if !reliable {
 					delays[0] += sim.Time(h.network.next() % 12)
 					if h.network.next()%5 == 0 {
 						delays = append(delays, 1+sim.Time(h.network.next()%12))
@@ -199,7 +334,8 @@ func (h *host) effects(owner int, effects []vsr.Effect) {
 			if h.j.err != nil {
 				return
 			}
-			if len(delays) > 2 || (h.healed && !reflect.DeepEqual(delays, []sim.Time{healedDelay})) {
+			if len(delays) > 2 || blocked && len(delays) != 0 ||
+				reliable && !blocked && (len(delays) != 1 || delays[0] != healedDelay) {
 				h.err = fmt.Errorf("invalid network decision")
 				return
 			}
@@ -217,7 +353,7 @@ func (h *host) effects(owner int, effects []vsr.Effect) {
 			}
 		case vsr.ArmEffect:
 			delay := replicaRetry
-			if owner == vsr.ClientEndpoint {
+			if owner == h.membership.Client() {
 				delay = clientRetry
 			} else {
 				h.retryIncarnation[owner] = h.incarnation[owner]
@@ -239,60 +375,96 @@ type faultChoice struct {
 	Replica int
 }
 
-func (h *host) unavailable() int {
+func (h *host) unavailable() (count, first int) {
+	first = -1
 	for id, r := range h.replicas {
 		if h.stopped[id] || r.Recovering() {
-			return id
+			if count == 0 {
+				first = id
+			}
+			count++
 		}
 	}
-	return -1
+	return count, first
 }
 
 func (h *host) fault() {
 	var choice faultChoice
 	h.j.decide("fault", h.runner.Now(), &choice, func() {
-		id := h.unavailable()
-		if id >= 0 {
+		count, id := h.unavailable()
+		if count > 0 && (count >= h.membership.Quorum()-1 || h.crashes.next()%2 == 0) {
 			choice = faultChoice{"wait", id}
 			if h.stopped[id] {
 				choice.Action = "restart"
 			}
 			return
 		}
-		choice = faultChoice{[]string{"crash", "isolate", "connect"}[h.crashes.next()%3], int(h.crashes.next() % 3)}
+		action := []string{"crash", "isolate", "connect"}[h.crashes.next()%3]
+		replica := int(h.crashes.next() % uint64(h.membership.Size()))
+		if h.stopped[replica] || h.replicas[replica].Recovering() {
+			action = "connect"
+		}
+		choice = faultChoice{action, replica}
 	})
 	if h.j.err != nil {
 		return
 	}
-	if choice.Replica < 0 || choice.Replica >= 3 {
+	if !h.membership.Contains(choice.Replica) {
 		h.err = fmt.Errorf("invalid fault replica")
 		return
 	}
 	id := choice.Replica
 	switch choice.Action {
 	case "wait":
-		if h.unavailable() != id {
+		if _, first := h.unavailable(); first != id || h.stopped[id] {
 			h.err = fmt.Errorf("invalid recovery wait")
 		}
 	case "restart":
 		h.restart(id)
 	case "crash":
-		if h.unavailable() >= 0 {
+		if count, _ := h.unavailable(); count >= h.membership.Quorum()-1 || h.stopped[id] || h.replicas[id].Recovering() {
 			h.err = fmt.Errorf("failure budget exceeded")
 			return
 		}
-		h.stopped[id] = true
-		h.incarnation[id]++
-		h.runner.Cancel(endpoint(id), h.retry[id])
-		h.runner.Cancel(endpoint(id), h.clocks[id])
+		h.stop(id)
 	case "isolate":
-		h.isolated = id
+		h.clearLinks()
+		h.blockReplica(id, true, true)
 	case "connect":
-		h.isolated = -1
+		h.clearLinks()
 	default:
 		h.err = fmt.Errorf("invalid fault action %q", choice.Action)
 	}
 	h.check()
+}
+
+func (h *host) clearLinks() {
+	for _, links := range h.blocked {
+		clear(links)
+	}
+}
+
+func (h *host) blockReplica(id int, incoming, outgoing bool) {
+	for peer := range h.blocked {
+		if peer != id {
+			h.blocked[peer][id] = h.blocked[peer][id] || incoming
+			h.blocked[id][peer] = h.blocked[id][peer] || outgoing
+		}
+	}
+}
+
+func (h *host) journalPath(id int) string {
+	return filepath.Join(h.journalDir, fmt.Sprintf("replica-%d.wal", id))
+}
+
+func (h *host) stop(id int) {
+	if err := h.replicas[id].Close(); err != nil {
+		h.err = err
+	}
+	h.stopped[id] = true
+	h.incarnation[id]++
+	h.runner.Cancel(endpoint(id), h.retry[id])
+	h.runner.Cancel(endpoint(id), h.clocks[id])
 }
 
 func (h *host) restart(id int) {
@@ -300,22 +472,31 @@ func (h *host) restart(id int) {
 		h.err = fmt.Errorf("restart of running replica")
 		return
 	}
-	var nonce uint64
-	h.j.decide("nonce", h.runner.Now(), &nonce, func() {
-		for nonce == 0 {
-			nonce = h.nonces.next()
-		}
-	})
-	if h.j.err != nil {
-		return
-	}
-	if nonce == 0 || h.usedNonces[nonce] {
-		h.err = fmt.Errorf("zero or reused recovery nonce")
-		return
-	}
-	h.usedNonces[nonce] = true
 	var out []vsr.Effect
-	h.replicas[id], out = vsr.NewRecovering(id, nonce)
+	if h.config.Durable {
+		replica, effects, err := vsr.OpenReplica(h.journalPath(id), h.membership, id)
+		if err != nil {
+			h.err = err
+			return
+		}
+		h.replicas[id], out = replica, effects
+	} else {
+		var nonce uint64
+		h.j.decide("nonce", h.runner.Now(), &nonce, func() {
+			for nonce == 0 {
+				nonce = h.nonces.next()
+			}
+		})
+		if h.j.err != nil {
+			return
+		}
+		if nonce == 0 || h.usedNonces[nonce] {
+			h.err = fmt.Errorf("zero or reused recovery nonce")
+			return
+		}
+		h.usedNonces[nonce] = true
+		h.replicas[id], out = vsr.NewRecoveringReplica(h.membership, id, nonce)
+	}
 	h.checker.Restart(id)
 	h.stopped[id] = false
 	h.clocks[id] = h.runner.Arm(endpoint(id), "clock", clockInterval)
@@ -323,7 +504,8 @@ func (h *host) restart(id int) {
 }
 
 func (h *host) heal() {
-	h.healed, h.isolated = true, -1
+	h.healed = true
+	h.clearLinks()
 	h.j.observe("heal", h.runner.Now(), "bounded delay=1; restart stopped replicas")
 	for id := range h.replicas {
 		if h.stopped[id] {
@@ -339,7 +521,7 @@ func (h *host) check() {
 			h.err = fmt.Errorf("invalid counters r%d", a)
 			return
 		}
-		for b := a + 1; b < 3; b++ {
+		for b := a + 1; b < len(h.replicas); b++ {
 			if s.Applied == h.replicas[b].State().Applied && !reflect.DeepEqual(r.Snapshot(), h.replicas[b].Snapshot()) {
 				h.err = fmt.Errorf("state disagreement at equal applied positions r%d/r%d", a, b)
 				return

@@ -19,7 +19,7 @@ func (r *Replica) fetch(op, commit uint64) []Effect {
 func (r *Replica) fetchEffects() []Effect {
 	return []Effect{
 		{Kind: SendEffect, Message: Message{Kind: FetchState, From: r.id,
-			To: int(r.state.View % ReplicaCount), View: r.state.View,
+			To: r.membership.Primary(r.state.View), View: r.state.View,
 			TransferID: r.transferID, Commit: r.state.Commit}},
 		{Kind: ArmEffect, Message: Message{Kind: TransferRetry, From: r.id,
 			To: r.id, View: r.state.View, TransferID: r.transferID}},
@@ -37,24 +37,20 @@ func (r *Replica) finishTransfer(effects *[]Effect) {
 // Step has already checked destination and view. No newer-view installation or
 // crash recovery is implied by receiving STATE.
 func (r *Replica) transfer(m Message) []Effect {
-	primary := int(r.state.View % ReplicaCount)
+	primary := r.membership.Primary(r.state.View)
 	switch m.Kind {
 	case TransferRetry:
 		if r.id != primary && m.From == r.id && r.transferID != 0 && m.TransferID == r.transferID {
 			return r.fetchEffects()
 		}
 	case FetchState:
-		if r.id != primary || m.From < 0 || m.From >= ReplicaCount || m.From == primary ||
+		if r.id != primary || !r.membership.Contains(m.From) || m.From == primary ||
 			m.TransferID == 0 || m.Commit > r.state.Commit {
 			return nil
 		}
-		entries := make([]LogEntry, len(r.log))
-		for i, e := range r.log {
-			entries[i] = LogEntry{RequestID: e.requestID, Command: e.command}
-		}
 		return []Effect{{Kind: SendEffect, Message: Message{Kind: StateTransfer,
 			From: r.id, To: m.From, View: r.state.View, TransferID: m.TransferID,
-			Op: r.state.Op, Commit: r.state.Commit, Entries: entries}}}
+			Op: r.state.Op, Commit: r.state.Commit, Entries: r.historySuffix(0)}}}
 	case StateTransfer:
 		if r.id == primary || m.From != primary || r.transferID == 0 || m.TransferID != r.transferID ||
 			m.Op != uint64(len(m.Entries)) || m.Commit > m.Op ||
@@ -80,6 +76,7 @@ func (r *Replica) transfer(m Message) []Effect {
 		r.state.Op = m.Op
 		var effects []Effect
 		r.advance(m.Commit, &effects)
+		r.primaryActivity()
 		r.finishTransfer(&effects)
 		if r.state.Op > r.state.Commit {
 			effects = append(effects, Effect{Kind: SendEffect, Message: Message{Kind: PrepareOK,

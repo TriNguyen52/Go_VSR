@@ -1,6 +1,6 @@
 # Viewstamped Replication in Go
 
-This project implements **Viewstamped Replication (VSR)** through a key-value store supporting `Put` (set a value), `Add` (increase or decrease it), and `Get` (read it). A missing key reads as zero. Adding beyond the integer's limits returns an error without changing the data.
+This project implements **Viewstamped Replication (VSR)** through a key-value store supporting `Put` (set a value), `Add` (increase or decrease it), and `Get` (read it). The simulator defaults to three replicas and can run a five-replica group with optional disk-backed logs. A missing key reads as zero. Adding beyond the integer's limits returns an error without changing the data.
 
 ## Try it
 
@@ -32,11 +32,11 @@ For more experiments, see the [network fault lab](vsr-network-lab.md).
 
 | Situation | Implemented behavior |
 |---|---|
-| Normal reads and writes | Three replicas record requests in order; the primary waits for a quorum before executing and replying. |
+| Normal reads and writes | Replicas record requests in order. The primary needs two votes in a three-replica group or three votes in a five-replica group before executing and replying. |
 | Lost requests, acknowledgments, or replies | The client and replicas retry. Repeating the same request number returns the saved result instead of executing it again. |
 | Duplicate or out-of-order messages | Duplicate messages do not repeat an operation. A backup with missing entries fetches history before acknowledging the later entry. |
-| A slow or disconnected backup | The other two replicas can continue. The lagging backup catch up later. |
-| A primary that stops or becomes unreachable | Local timeouts start a change of primary. The connected pair can resume service, preserving committed work. |
+| Slow or disconnected replicas | A communicating majority can continue. Lagging replicas catch up later. |
+| A primary that stops or becomes unreachable | Local timeouts start a view change. A connected majority can resume service and preserve committed work. |
 | The next primary is also unreachable | Further timeouts move to later views until a suitable primary and quorum can communicate. |
 | No communicating quorum | New requests remain unfinished. |
 
@@ -49,7 +49,7 @@ when retrying, allowing the new primary to return the existing result.
 The current failures are stopped replicas and messages that are delayed, lost, duplicated, or reordered. Sender identities are trusted. Corrupted data are not considered.
 
 
-**Crash recovery is implemented (M8).** A restarted replica begins empty and cannot vote until both survivors respond, including the primary of the highest reported view. At most one replica may be crashed or recovering at a time. Losing all volatile copies remains unsupported; there is no disk persistence. The single client stays alive and keeps increasing request numbers.
+In memory-only mode, a restarted replica begins empty and cannot vote until a majority of peers responds, including the primary of the highest reported view. The volatile recovery budget is one stopped or recovering replica out of three, or two out of five. The simulator has one client with one outstanding request. The membership is fixed at startup.
 
 ## Recovery demonstration
 
@@ -60,6 +60,21 @@ go test ./internal/vsr -run '^TestRecoveryDemo$' -count=1 -v
 ![Recovery protocol sequence](docs/recovery.svg)
 
 See [recovery protocol details](docs/recovery.md) for nonce handling, timer fencing, and the failure budget.
+
+## Five replicas and disk recovery
+
+```powershell
+# Five replicas with a quorum of three
+go run ./cmd/vsr-campaign -replicas 5
+
+# Use a separate disk-backed write-ahead log for each simulated replica
+go run ./cmd/vsr-campaign -replicas 5 -durable
+
+# Lose a committed reply, restart all five replicas, and retry the same Add
+go test ./internal/campaign -run '^TestFiveReplicaDurableRestart$' -count=1 -v
+```
+
+Durable replicas sync prepared entries, view state, and commit positions before exposing the corresponding protocol effects. During restart, each replica replays its committed prefix into the key-value store, restores the cached request results, and moves into a new view with any prepared suffix intact. The simulator creates one temporary directory per durable campaign, reopens the same files during replica restarts, and removes the directory at the end. A campaign replay starts from a fresh set of files.
 
 ## Seeded fault campaigns and replay (M9)
 
@@ -83,6 +98,47 @@ an incompatible executable or divergent trace fails explicitly.
 
 See [M9 details and failure diagnostics](M9.md) for limits, regression scenarios,
 and commands. This remains one client with one outstanding request.
+
+## Quorum liveness campaigns
+
+Quorum mode runs the seeded fault phase, then gives the chosen majority and the
+client reliable one-tick delivery. The remaining replicas stay stopped, isolated,
+send-only, or receive-only. Messages already in flight keep their scheduled
+arrival time and are dropped if their direction is blocked at delivery.
+
+```powershell
+go build -o artifacts/vsr-campaign.exe ./cmd/vsr-campaign
+
+# Run all 12 cases for three replicas from a fresh cluster.
+./artifacts/vsr-campaign.exe -seed 1 -quorum matrix -fault-until 0
+
+# Run all 40 cases for five replicas from a fresh cluster.
+./artifacts/vsr-campaign.exe -replicas 5 -seed 1 -quorum matrix -fault-until 0
+
+# Run a seeded fault phase before keeping replica 2 stopped.
+./artifacts/vsr-campaign.exe -seed 1 -quorum '0,1' -permanent-fault stopped
+
+# Compare the fault-free control with the one-way fault regression.
+./artifacts/vsr-campaign.exe -probe baseline
+./artifacts/vsr-campaign.exe -probe stall
+./artifacts/vsr-campaign.exe -replay campaign-traces/seed-1-probe-stall.json
+```
+
+The workload carries its outstanding request across the transition and submits
+fresh requests for 500 ticks by default. A request may wait up to 200 ticks
+after submission or the transition, whichever came later. All healthy replicas
+must apply all completed work by 200 ticks after the observation window. Use
+`-observe`, `-request-limit`, and `-catch-up-limit` to set these budgets.
+The fixed probe starts its first request at tick 100 and uses a 70-tick request
+limit. Replica 2 can send but cannot receive. The healthy replicas require a return path before acting on its higher-view requests, so the workload can continue.
+
+The selected majority must be running and recovered when the seeded phase
+ends. Link-fault cases also need the remaining replicas to be running. The matrix reports
+ineligible cases separately, saves their journals, and exits unsuccessfully if
+any case fails or is ineligible. Use `-fault-until 0` to exercise every case from
+a fresh cluster. Matrix journals include the seed, quorum members, and fault in the
+filename. Replay uses the original executable and returns the original failure
+status when it reproduces a failed run.
 
 ## Files
 
