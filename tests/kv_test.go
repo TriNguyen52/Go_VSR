@@ -1,4 +1,4 @@
-package kv_test
+package tests
 
 import (
 	"fmt"
@@ -124,7 +124,7 @@ func TestSnapshotOwnershipAndMissingKeys(t *testing.T) {
 	}
 }
 
-func ExampleStore() {
+func Example_store() {
 	var s kv.Store
 	fmt.Println("Put(x,0):", s.Apply(kv.Command{Op: kv.Put, Key: "x", Value: 0}).Value)
 	fmt.Println("Add(x,1):", s.Apply(kv.Command{Op: kv.Add, Key: "x", Value: 1}).Value)

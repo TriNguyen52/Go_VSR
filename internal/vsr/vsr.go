@@ -40,7 +40,7 @@ const (
 // Op identifies a log position in prepares, acknowledgments, and replies.
 // Commit tells backups how far the primary has committed.
 // Result carries the reply to the client.
-// Entries is read-only during Step; emitted STATE messages own their log copy.
+// Entries is read-only during Step; emitted history messages own their log copy.
 type Message struct {
 	Nonce            uint64 // Injected fresh recovery identity; never reused across restarts.
 	LastNormalView   uint64
@@ -51,7 +51,8 @@ type Message struct {
 	Result           kv.Result
 	RequestID        uint64     // Client request identity.
 	TransferID       uint64     // Separate from client request IDs; scoped to requester and view.
-	Entries          []LogEntry // Full history for transfer and view-change messages.
+	TransferBase     uint64     `json:",omitempty"` // Number of leading entries omitted in same-view catch-up.
+	Entries          []LogEntry // Full history, or a same-view suffix with one overlapping entry.
 }
 
 // LogEntry transfers request identity and command, never cached application results.
@@ -169,9 +170,13 @@ func (r *Replica) Log() []kv.Command {
 }
 
 func (r *Replica) historySuffix(prefix uint64) []LogEntry {
-	var entries []LogEntry
-	for _, e := range r.log[prefix:] {
-		entries = append(entries, LogEntry{e.requestID, e.command})
+	log := r.log[prefix:]
+	if len(log) == 0 {
+		return nil
+	}
+	entries := make([]LogEntry, len(log))
+	for i, e := range log {
+		entries[i] = LogEntry{RequestID: e.requestID, Command: e.command}
 	}
 	return entries
 }
@@ -267,9 +272,7 @@ func (r *Replica) step(m Message) []Effect {
 		if r.state.Op != r.state.Commit || (len(r.log) > 0 && m.RequestID <= r.log[len(r.log)-1].requestID) {
 			return nil
 		}
-		r.log = append(r.log, entry{command: m.Command, requestID: m.RequestID})
-		r.state.Op++
-		r.records[m.RequestID] = r.state.Op
+		r.appendEntry(m.RequestID, m.Command)
 		clear(r.acks)
 		prepare()
 		arm()
@@ -299,9 +302,7 @@ func (r *Replica) step(m Message) []Effect {
 			if len(r.log) > 0 && m.RequestID <= r.log[len(r.log)-1].requestID {
 				return nil
 			}
-			r.log = append(r.log, entry{command: m.Command, requestID: m.RequestID})
-			r.state.Op++
-			r.records[m.RequestID] = m.Op
+			r.appendEntry(m.RequestID, m.Command)
 		}
 		r.advance(m.Commit, &effects)
 		r.primaryActivity()
@@ -335,6 +336,12 @@ func (r *Replica) step(m Message) []Effect {
 		r.finishTransfer(&effects)
 	}
 	return effects
+}
+
+func (r *Replica) appendEntry(requestID uint64, command kv.Command) {
+	r.log = append(r.log, entry{command: command, requestID: requestID})
+	r.state.Op++
+	r.records[requestID] = r.state.Op
 }
 
 // advance commits and executes log entries in order through target.

@@ -1,0 +1,81 @@
+name: Go
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Go (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            go.sum
+      - name: Check formatting
+        shell: bash
+        run: |
+          unformatted=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            printf 'Run gofmt on these files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Check module metadata
+        if: runner.os == 'Linux'
+        run: go mod tidy -diff
+      - name: Vet
+        run: go vet ./...
+      - name: Staticcheck
+        if: runner.os == 'Linux'
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Test with race detection and coverage
+        if: runner.os == 'Linux'
+        env:
+          CGO_ENABLED: '1'
+        run: go test -count=1 -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+      - name: Summarize coverage
+        if: runner.os == 'Linux'
+        run: |
+          go tool cover -func=coverage.out > coverage-summary.txt
+          {
+            echo '### Go statement coverage'
+            echo '```text'
+            tail -n 1 coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-coverage
+          path: |
+            coverage.out
+            coverage-summary.txt
+          if-no-files-found: error
+      - name: Test on Windows
+        if: runner.os == 'Windows'
+        run: go test -count=1 ./...
+      - name: Record and replay a campaign
+        shell: bash
+        run: |
+          go build -o artifacts/vsr-campaign.exe ./cmd/vsr-campaign
+          ./artifacts/vsr-campaign.exe -seed 7 -out campaign-traces
+          ./artifacts/vsr-campaign.exe -replay campaign-traces/seed-7.json

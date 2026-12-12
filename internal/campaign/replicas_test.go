@@ -32,13 +32,13 @@ func TestFiveReplicaDurableRestart(t *testing.T) {
 			if done() {
 				return
 			}
-			h.runner.Run(1)
+			h.Runner.Run(1)
 		}
 		t.Fatal("cluster did not converge")
 	}
 	submit := func(command kv.Command) {
 		t.Helper()
-		out, err := h.client.Start(command)
+		out, err := h.Client.Start(command)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,33 +46,33 @@ func TestFiveReplicaDurableRestart(t *testing.T) {
 	}
 
 	submit(kv.Command{Op: kv.Add, Key: "x", Value: 1})
-	runUntil(func() bool { return h.replicas[0].State().Commit == 1 })
-	if !h.client.Pending() {
+	runUntil(func() bool { return h.Replicas[0].State().Commit == 1 })
+	if !h.Client.Pending() {
 		t.Fatal("original reply arrived")
 	}
 	// Stop all five before any backup receives the commit notification. The
 	// new view has to reconcile the durable prepared entries and commit index.
-	for id := range h.replicas {
-		if id != 0 && h.replicas[id].State().Commit != 0 {
+	for id := range h.Replicas {
+		if id != 0 && h.Replicas[id].State().Commit != 0 {
 			t.Fatalf("backup %d learned the commit before restart", id)
 		}
 		h.stop(id)
 	}
 	h.clearLinks()
-	for id := range h.replicas {
+	for id := range h.Replicas {
 		h.restart(id)
 	}
-	runUntil(func() bool { return !h.client.Pending() })
-	if got := h.client.Response(); got.View == 0 || got.Op != 1 || got.Result != (kv.Result{Value: 1}) {
+	runUntil(func() bool { return !h.Client.Pending() })
+	if got := h.Client.Response(); got.View == 0 || got.Op != 1 || got.Result != (kv.Result{Value: 1}) {
 		t.Fatalf("retry returned %+v", got)
 	}
 	submit(kv.Command{Op: kv.Get, Key: "x"})
-	runUntil(func() bool { return !h.client.Pending() })
-	if got := h.client.Response(); got.Op != 2 || got.Result != (kv.Result{Value: 1}) {
+	runUntil(func() bool { return !h.Client.Pending() })
+	if got := h.Client.Response(); got.Op != 2 || got.Result != (kv.Result{Value: 1}) {
 		t.Fatalf("read after restart returned %+v", got)
 	}
 	runUntil(func() bool {
-		for _, replica := range h.replicas {
+		for _, replica := range h.Replicas {
 			if replica.State().Applied != 2 {
 				return false
 			}

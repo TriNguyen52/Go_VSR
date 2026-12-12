@@ -4,7 +4,7 @@ This project implements **Viewstamped Replication (VSR)** through a key-value st
 
 ## Try it
 
-The repository uses Go **1.27.3**. From the repository root, run:
+Install Go **1.27.3 or later**. CI tests the minimum version on Linux and Windows. From the repository root, run
 
 ```powershell
 go test ./...
@@ -14,19 +14,18 @@ Run these demonstrations with verbose output to see the replicas' progress:
 
 ```powershell
 # One Add request, with no network faults.
-go test ./internal/vsr -run '^TestNetworkLab$/baseline$' -count=1 -v
+go test ./tests -run '^TestNetworkLab$/baseline$' -count=1 -v
 
 # Lose the reply, stop the primary, and retry without adding twice.
-go test ./internal/vsr -run '^TestAutomaticFailoverAmbiguousOutcome$' -count=1 -v
+go test ./tests -run '^TestAutomaticFailoverAmbiguousOutcome$' -count=1 -v
 
 # Separate the primary from the other replicas, then restore communication.
-go test ./internal/vsr -run '^TestNetworkLab$/partition-heal$' -count=1 -v
+go test ./tests -run '^TestNetworkLab$/partition-heal$' -count=1 -v
 ```
 
 The first demonstration ends with `x=1` on all three copies. The second shows that a retried `Add(x,1)` returns 1, and a new, separate `Add(x,1)` returns 2. The third shows the two connected copies continuing, then the old primary catching up after communication returns.
 
-For more experiments, see the [network fault lab](vsr-network-lab.md). 
-
+For more experiments, see the [network fault lab](docs/network-lab.md).
 
 ## What currently works
 
@@ -34,7 +33,7 @@ For more experiments, see the [network fault lab](vsr-network-lab.md).
 |---|---|
 | Normal reads and writes | Replicas record requests in order. The primary needs two votes in a three-replica group or three votes in a five-replica group before executing and replying. |
 | Lost requests, acknowledgments, or replies | The client and replicas retry. Repeating the same request number returns the saved result instead of executing it again. |
-| Duplicate or out-of-order messages | Duplicate messages do not repeat an operation. A backup with missing entries fetches history before acknowledging the later entry. |
+| Duplicate or out-of-order messages | Duplicate messages do not repeat an operation. A backup fills its log gap before acknowledging the later entry. Within a view, the primary sends only the missing suffix and its boundary entry. |
 | Slow or disconnected replicas | A communicating majority can continue. Lagging replicas catch up later. |
 | A primary that stops or becomes unreachable | Local timeouts start a view change. A connected majority can resume service and preserve committed work. |
 | The next primary is also unreachable | Further timeouts move to later views until a suitable primary and quorum can communicate. |
@@ -54,7 +53,7 @@ In memory-only mode, a restarted replica begins empty and cannot vote until a ma
 ## Recovery demonstration
 
 ```powershell
-go test ./internal/vsr -run '^TestRecoveryDemo$' -count=1 -v
+go test ./tests -run '^TestRecoveryDemo$' -count=1 -v
 ```
 
 ![Recovery protocol sequence](docs/recovery.svg)
@@ -145,11 +144,27 @@ status when it reproduces a failed run.
 | Location | Purpose |
 |---|---|
 | [`internal/kv`](internal/kv) | The integer key-value store and command behavior. |
-| [`internal/vsr`](internal/vsr) | Replication, catch-up, view changes, local timeouts, and scenario tests. |
+| [`internal/vsr`](internal/vsr) | Replication, catch-up, view changes, and local timeouts. |
 | [`internal/client`](internal/client) | Request numbering, retries, and reply handling. |
 | [`internal/sim`](internal/sim) | Virtual-time event delivery, timers, and traces. |
+| [`internal/vsrsim`](internal/vsrsim) | Shared adapter for protocol effects, local timers, and replica restarts. |
 | [`internal/checker`](internal/checker) | Independent checks of history and application results. |
 | [`internal/campaign`](internal/campaign) | Seeded fault generation, healing, journals, and checked replay. |
 | [`cmd/vsr-campaign`](cmd/vsr-campaign) | Campaign and replay command. |
+| [`tests`](tests) | Tests and runnable examples that use exported APIs, plus recorded fixtures. |
+
+## Extend the simulator
+
+- **Add a KV command.** Implement it in [`internal/kv`](internal/kv) and update the independent reference model in [`internal/checker`](internal/checker).
+- **Change the replication protocol.** Start in [`internal/vsr`](internal/vsr). Run the relevant scenario test, then the full test suite, which includes recorded regression traces.
+- **Add a network fault.** Start with a scripted case in the [network fault lab](tests/network_lab_test.go). To add a seeded fault, work in [`internal/campaign`](internal/campaign) and verify that a recorded run replays.
+
+Put tests of exported behavior in [`tests/`](tests) and fixtures in [`tests/testdata/`](tests/testdata). Tests and benchmarks that need unexported names live beside the package they exercise. Before opening a pull request, format changed Go files with `gofmt` and run `go vet ./...` and `go test ./...`.
+
+The [runnable campaign example](tests/campaign_example_test.go) submits one operation. To compare catch-up from an empty log with catch-up when just one entry is missing, run
+
+```sh
+go test ./internal/vsr -run '^$' -bench '^BenchmarkStateTransfer$' -benchmem
+```
 
 

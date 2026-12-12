@@ -110,21 +110,21 @@ func (h *host) freezeQuorum() {
 	config := h.config.Quorum
 	q := h.quorum
 	q.Attempted = true
-	q.Transition = h.runner.Now()
+	q.Transition = h.Runner.Now()
 	q.ObservationEnd = q.Transition + config.Observe
 	q.StartedAtTransition = h.started
 	q.CompletedAtTransition = h.completed
-	q.ViewsAtTransition = make([]uint64, len(h.replicas))
+	q.ViewsAtTransition = make([]uint64, len(h.Replicas))
 	var outside []int
-	for id, replica := range h.replicas {
+	for id, replica := range h.Replicas {
 		q.ViewsAtTransition[id] = replica.State().View
 		if slices.Contains(config.Healthy, id) {
-			if h.stopped[id] || replica.Recovering() {
+			if h.Stopped[id] || replica.Recovering() {
 				h.err = fmt.Errorf("%w: healthy replica %d is stopped or recovering", ErrQuorumUnavailable, id)
 				return
 			}
 		} else {
-			if h.stopped[id] && config.Fault != Stopped {
+			if h.Stopped[id] && config.Fault != Stopped {
 				h.err = fmt.Errorf("%w: replica %d is already stopped and cannot exercise %s", ErrQuorumUnavailable, id, config.Fault)
 				return
 			}
@@ -133,7 +133,7 @@ func (h *host) freezeQuorum() {
 	}
 	h.clearLinks()
 	for _, id := range outside {
-		if config.Fault == Stopped && !h.stopped[id] {
+		if config.Fault == Stopped && !h.Stopped[id] {
 			h.stop(id)
 		}
 		h.blockReplica(id, config.Fault != ReceiveOnly && config.Fault != noFault, config.Fault != SendOnly && config.Fault != noFault)
@@ -146,11 +146,11 @@ func (h *host) freezeQuorum() {
 		Stopped          []bool
 		ObservationEnd   sim.Time
 		Views            []uint64
-	}{config.Healthy, outside, config.Fault, h.blocked, h.stopped, q.ObservationEnd, q.ViewsAtTransition})
+	}{config.Healthy, outside, config.Fault, h.blocked, h.Stopped, q.ObservationEnd, q.ViewsAtTransition})
 }
 
 func (h *host) quorumWait() sim.Time {
-	return h.runner.Now() - max(h.requestStarted, h.quorum.Transition)
+	return h.Runner.Now() - max(h.requestStarted, h.quorum.Transition)
 }
 
 // Check deadlines after all events at the current tick have been delivered.
@@ -160,8 +160,8 @@ func (h *host) checkQuorumProgress() bool {
 		return false
 	}
 	config := h.config.Quorum
-	now := h.runner.Now()
-	if h.client.Pending() && h.quorumWait() >= config.RequestLimit {
+	now := h.Runner.Now()
+	if h.Client.Pending() && h.quorumWait() >= config.RequestLimit {
 		h.err = fmt.Errorf("liveness deadline: request=%d pending=%d limit=%d starting-views=%v", h.started, h.quorumWait(), config.RequestLimit, q.ViewsAtTransition)
 		return false
 	}
@@ -171,10 +171,10 @@ func (h *host) checkQuorumProgress() bool {
 	applied := make([]uint64, len(config.Healthy))
 	caughtUp := true
 	for index, id := range config.Healthy {
-		applied[index] = h.replicas[id].State().Applied
+		applied[index] = h.Replicas[id].State().Applied
 		caughtUp = caughtUp && applied[index] >= uint64(h.completed)
 	}
-	if !h.client.Pending() && caughtUp {
+	if !h.Client.Pending() && caughtUp {
 		if h.completed > q.StartedAtTransition {
 			return true
 		}
@@ -182,7 +182,7 @@ func (h *host) checkQuorumProgress() bool {
 		return false
 	}
 	if now-q.ObservationEnd >= config.CatchUpLimit {
-		h.err = fmt.Errorf("catch-up deadline: completed=%d applied=%v pending=%t", h.completed, applied, h.client.Pending())
+		h.err = fmt.Errorf("catch-up deadline: completed=%d applied=%v pending=%t", h.completed, applied, h.Client.Pending())
 	}
 	return false
 }

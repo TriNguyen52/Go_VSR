@@ -42,6 +42,9 @@ func TestSmallCampaign(t *testing.T) {
 				if effect.Kind == vsr.ObserveEffect {
 					coverage[string(effect.Observation.Kind)]++
 				}
+				if effect.Kind == vsr.SendEffect && effect.Message.Kind == vsr.StateTransfer && effect.Message.TransferBase > 0 {
+					coverage["suffix-transfer"]++
+				}
 			case "network":
 				var delays []int64
 				if err := json.Unmarshal(e.Data, &delays); err != nil {
@@ -56,7 +59,7 @@ func TestSmallCampaign(t *testing.T) {
 			}
 		}
 	}
-	for _, kind := range []string{"crash", "restart", "isolate", "drop", "duplicate", "committed", "applied", "selected", "installed"} {
+	for _, kind := range []string{"crash", "restart", "isolate", "drop", "duplicate", "committed", "applied", "selected", "installed", "suffix-transfer"} {
 		if coverage[kind] == 0 {
 			t.Fatalf("campaign did not exercise %s", kind)
 		}

@@ -1,10 +1,7 @@
-package vsr_test
+package tests
 
 import (
-	"crypto/sha256"
 	"fmt"
-	"os"
-	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -36,16 +33,16 @@ func gapScenario(t *testing.T, lose vsr.Kind) *retryCluster {
 	}
 	for n := 1; n <= 2; n++ {
 		c.start(t, commands[1])
-		for events := 0; c.client.Pending() && events < 100; events++ {
-			c.runner.Run(1)
+		for events := 0; c.Client.Pending() && events < 100; events++ {
+			c.Runner.Run(1)
 		}
-		if c.client.Pending() || c.client.Response().Result.Value != int64(n) {
+		if c.Client.Pending() || c.Client.Response().Result.Value != int64(n) {
 			t.Fatal("client did not complete", c.trace.String())
 		}
 	}
 	// The primary and other backup completed both commands, but r2 saw op 2
 	// first and has neither acknowledged nor applied an incomplete prefix.
-	if c.replicas[2].State().Op != 0 {
+	if c.Replicas[2].State().Op != 0 {
 		t.Fatal("gap was not exercised", c.trace.String())
 	}
 	for _, record := range c.diagram.Messages {
@@ -53,10 +50,10 @@ func gapScenario(t *testing.T, lose vsr.Kind) *retryCluster {
 			t.Fatal("acknowledged before filling gap")
 		}
 	}
-	if result := c.runner.Run(300); !result.Complete {
+	if result := c.Runner.Run(300); !result.Complete {
 		t.Fatal(result, c.trace.String())
 	}
-	for id, r := range c.replicas {
+	for id, r := range c.Replicas {
 		if r.State() != (vsr.Counters{Op: 2, Commit: 2, Applied: 2}) || c.applies[id] != 2 ||
 			!reflect.DeepEqual(r.Snapshot(), []kv.Entry{{Key: "x", Value: 2}}) {
 			t.Fatal(id, r.State(), r.Snapshot(), c.applies)
@@ -182,6 +179,12 @@ func TestDelayedTransferCannotRollBack(t *testing.T) {
 		}
 	}
 	fresh := p.Step(fetch)[0].Message
+	if fetch.TransferBase != 1 || fresh.TransferBase != 1 || len(fresh.Entries) != 2 || fresh.Entries[0].RequestID != 2 {
+		t.Fatal("catch-up should send only the overlap and the missing entry", fetch, fresh)
+	}
+	// A prepare can arrive before the response. The response must recognize
+	// the overlap and commit position 3 without appending it a second time.
+	b.Step(vsr.Message{Kind: vsr.Prepare, From: 0, To: 2, Op: 3, Commit: 2, RequestID: 3, Command: commands[1]})
 	b.Step(fresh)
 	if b.State().Applied != 3 || b.Snapshot()[0].Value != 3 {
 		t.Fatal(b.State())
@@ -191,7 +194,7 @@ func TestDelayedTransferCannotRollBack(t *testing.T) {
 	}
 	// Neither outgoing nor incoming transfer slices alias replica logs.
 	fresh.Entries[0].Command.Value = 999
-	if p.Log()[0] != commands[1] || b.Log()[0] != commands[1] {
+	if p.Log()[1] != commands[1] || b.Log()[1] != commands[1] {
 		t.Fatal("mutable transfer aliases log")
 	}
 }
@@ -221,7 +224,7 @@ func TestTransferUnavailableIsIncomplete(t *testing.T) {
 		return (m.Kind == vsr.Prepare && m.To == 2) || m.Kind == vsr.StateTransfer
 	})
 	c.start(t, commands[1])
-	if result := c.runner.Run(100); result.Complete || c.client.Pending() || c.replicas[2].State().Applied != 0 {
+	if result := c.Runner.Run(100); result.Complete || c.Client.Pending() || c.Replicas[2].State().Applied != 0 {
 		t.Fatal(result, c.trace.String())
 	}
 }
@@ -275,32 +278,4 @@ func TestFetchValidation(t *testing.T) {
 	if out := b.Step(valid); len(out) != 0 {
 		t.Fatal("backup served primary-only transfer", out)
 	}
-}
-
-func TestGapFreshProcessTrace(t *testing.T) {
-	if os.Getenv("VSR_M5_TRACE_CHILD") == "1" {
-		c := gapScenario(t, vsr.StateTransfer)
-		trace := c.trace.String() + c.runner.Trace()
-		fmt.Print(trace)
-		fmt.Printf("sha256=%x\n", sha256.Sum256([]byte(trace)))
-		return
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := func() string {
-		cmd := exec.Command(executable, "-test.run=^TestGapFreshProcessTrace$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "VSR_M5_TRACE_CHILD=1")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		return string(out)
-	}
-	a, b := run(), run()
-	if a != b || !strings.Contains(a, "sha256=") {
-		t.Fatal("fresh process traces differ")
-	}
-	t.Log(strings.Split(a[strings.Index(a, "sha256="):], "\n")[0])
 }

@@ -17,10 +17,12 @@ func (r *Replica) fetch(op, commit uint64) []Effect {
 }
 
 func (r *Replica) fetchEffects() []Effect {
+	// Keep one entry in common so the backup can check the join.
+	base := max(r.state.Op, 1) - 1
 	return []Effect{
 		{Kind: SendEffect, Message: Message{Kind: FetchState, From: r.id,
 			To: r.membership.Primary(r.state.View), View: r.state.View,
-			TransferID: r.transferID, Commit: r.state.Commit}},
+			TransferID: r.transferID, TransferBase: base, Commit: r.state.Commit}},
 		{Kind: ArmEffect, Message: Message{Kind: TransferRetry, From: r.id,
 			To: r.id, View: r.state.View, TransferID: r.transferID}},
 	}
@@ -33,11 +35,12 @@ func (r *Replica) finishTransfer(effects *[]Effect) {
 	}
 }
 
-// transfer implements the project's full-log, current-primary-only wire format.
+// transfer copies the missing suffix from the current view's primary.
 // Step has already checked destination and view. No newer-view installation or
 // crash recovery is implied by receiving STATE.
 func (r *Replica) transfer(m Message) []Effect {
 	primary := r.membership.Primary(r.state.View)
+	base := m.TransferBase
 	switch m.Kind {
 	case TransferRetry:
 		if r.id != primary && m.From == r.id && r.transferID != 0 && m.TransferID == r.transferID {
@@ -45,35 +48,32 @@ func (r *Replica) transfer(m Message) []Effect {
 		}
 	case FetchState:
 		if r.id != primary || !r.membership.Contains(m.From) || m.From == primary ||
-			m.TransferID == 0 || m.Commit > r.state.Commit {
+			m.TransferID == 0 || m.Commit > r.state.Commit || base >= max(r.state.Op, 1) {
 			return nil
 		}
 		return []Effect{{Kind: SendEffect, Message: Message{Kind: StateTransfer,
 			From: r.id, To: m.From, View: r.state.View, TransferID: m.TransferID,
-			Op: r.state.Op, Commit: r.state.Commit, Entries: r.historySuffix(0)}}}
+			TransferBase: base, Op: r.state.Op, Commit: r.state.Commit, Entries: r.historySuffix(base)}}}
 	case StateTransfer:
 		if r.id == primary || m.From != primary || r.transferID == 0 || m.TransferID != r.transferID ||
-			m.Op != uint64(len(m.Entries)) || m.Commit > m.Op ||
+			base >= max(r.state.Op, 1) || m.Commit > m.Op ||
 			m.Op < max(r.state.Op, r.wantOp) || m.Commit < max(r.state.Commit, r.wantCommit) {
 			return nil
 		}
-		// Validate the entire response before changing anything. In a single view
-		// even the prepared suffix is immutable, so preserve ALL local entries.
-		var previous uint64
-		for i, e := range m.Entries {
-			if e.RequestID <= previous {
-				return nil
-			}
-			previous = e.RequestID
-			if i < len(r.log) && (e.RequestID != r.log[i].requestID || e.Command != r.log[i].command) {
+		if m.Op-base != uint64(len(m.Entries)) || !orderedRequests(m.Entries) {
+			return nil
+		}
+		// Check the overlap, including any prepares received since the fetch.
+		overlap := r.log[base:]
+		for i, e := range overlap {
+			incoming := m.Entries[i]
+			if incoming.RequestID != e.requestID || incoming.Command != e.command {
 				panic("vsr: same-view state transfer conflicts with local history")
 			}
 		}
-		for _, e := range m.Entries[len(r.log):] {
-			r.log = append(r.log, entry{command: e.Command, requestID: e.RequestID})
-			r.records[e.RequestID] = uint64(len(r.log))
+		for _, e := range m.Entries[len(overlap):] {
+			r.appendEntry(e.RequestID, e.Command)
 		}
-		r.state.Op = m.Op
 		var effects []Effect
 		r.advance(m.Commit, &effects)
 		r.primaryActivity()

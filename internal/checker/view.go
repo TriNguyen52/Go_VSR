@@ -16,7 +16,7 @@ func (c *Checker) view(o vsr.Observation) error {
 		winner := -1
 		var commit uint64
 		for i, m := range o.Reports {
-			if !c.membership.Contains(m.From) || seen[m.From] || m.View != o.State.View || m.LastNormalView >= m.View || m.Op != uint64(len(m.Entries)) || m.Commit > m.Op {
+			if !c.membership.Contains(m.From) || seen[m.From] || m.View != o.State.View || m.LastNormalView >= m.View || m.TransferBase != 0 || m.Op != uint64(len(m.Entries)) || m.Commit > m.Op {
 				return fmt.Errorf("invalid selection report")
 			}
 			seen[m.From] = true
@@ -29,13 +29,12 @@ func (c *Checker) view(o vsr.Observation) error {
 			return fmt.Errorf("incorrect history selection")
 		}
 	}
-	for index := uint64(1); index <= uint64(len(c.history)); index++ {
-		command := c.history[index]
-		if c.views[index] >= o.State.View {
+	for i, commit := range c.history {
+		if commit.view >= o.State.View {
 			continue
 		}
-		if index > uint64(len(o.Entries)) || o.Entries[index-1].Command != command || o.Entries[index-1].RequestID != c.requests[index] {
-			return fmt.Errorf("installation omits committed history at %d", index)
+		if i >= len(o.Entries) || o.Entries[i].Command != commit.command || o.Entries[i].RequestID != commit.requestID {
+			return fmt.Errorf("installation omits committed history at %d", i+1)
 		}
 	}
 	return nil
