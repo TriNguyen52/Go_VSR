@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"go-vsr/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
 )
 
 func TestCommandSequence(t *testing.T) {

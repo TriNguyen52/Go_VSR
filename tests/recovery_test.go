@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func TestRecoveryFencingAndHighestView(t *testing.T) {

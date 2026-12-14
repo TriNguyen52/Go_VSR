@@ -17,6 +17,7 @@ func NewRecoveringReplica(membership Membership, id int, nonce uint64) (*Replica
 	return r, r.recoveryRetry()
 }
 
+// Recovering reports whether the replica is waiting for recovery reports.
 func (r *Replica) Recovering() bool { return r.recovering }
 
 func (r *Replica) recoveryRetry() []Effect {

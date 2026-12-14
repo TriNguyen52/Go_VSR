@@ -4,26 +4,17 @@ package campaign
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
-	"go-vsr/internal/vsrsim"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/vsrsim"
 )
 
-const Version = "vsr-campaign-3"
-
-const healedDelay sim.Time = 1
-
-// Build identifies the code executing a trace, not just its source commit.
-// The CLI supplies the executable digest so uncommitted edits are distinguished.
-type Build struct {
-	Revision, Toolchain, ExecutableSHA256 string
-	Dirty                                 bool
-}
-
+// Seeds separates the four deterministic random streams.
 type Seeds struct{ Workload, Network, Crashes, Nonces uint64 }
 
 // stream is SplitMix64: a specified, local stream independent of Go's global RNG.
@@ -38,12 +29,13 @@ func (s *stream) next() uint64 {
 	return z ^ (z >> 31)
 }
 
+// SeedsFrom derives independent stream seeds from a master seed.
 func SeedsFrom(seed uint64) Seeds {
 	s := stream(seed)
 	return Seeds{s.next(), s.next(), s.next(), s.next()}
 }
 
-// Initial membership, view, empty stores, timer cadence and delay rules are
+// Config specifies a bounded run. Initial membership, view, empty stores, timer cadence and delay rules are
 // fixed by Version. All variable workload and execution limits are explicit.
 type Config struct {
 	Durable             bool `json:",omitempty"`
@@ -55,6 +47,7 @@ type Config struct {
 	Quorum              *QuorumConfig `json:",omitempty"`
 }
 
+// Default returns a full-heal campaign for seed.
 func Default(seed uint64) Config {
 	return Config{Seeds: SeedsFrom(seed), Operations: 20, FaultUntil: 200, MaxTime: 5000, MaxEvents: 100000}
 }
@@ -66,6 +59,43 @@ func (c Config) membership() (vsr.Membership, error) {
 	return vsr.NewMembership(c.Replicas)
 }
 
+const maxOperations = 100_000
+
+// Validate checks limits, group size and quorum settings before a run.
+func (c Config) Validate() error {
+	switch {
+	case c.Operations < 1 || c.Operations > maxOperations:
+		return fmt.Errorf("operations must be between 1 and %d, got %d", maxOperations, c.Operations)
+	case c.FaultUntil < 0:
+		return errors.New("fault-until must be non-negative")
+	case c.MaxTime <= c.FaultUntil:
+		return errors.New("max-time must exceed fault-until")
+	case c.MaxEvents < 1:
+		return errors.New("max-events must be positive")
+	}
+	m, err := c.membership()
+	if err != nil {
+		return err
+	}
+	if c.Quorum != nil {
+		return c.Quorum.validate(c, m)
+	}
+	return nil
+}
+
+// Version identifies the trace format and deterministic simulation rules.
+const Version = "vsr-campaign-3"
+
+const healedDelay sim.Time = 1
+
+// Build identifies the code executing a trace, not just its source commit.
+// The CLI supplies the executable digest so uncommitted edits are distinguished.
+type Build struct {
+	Revision, Toolchain, ExecutableSHA256 string
+	Dirty                                 bool
+}
+
+// Header identifies the executable and initial conditions required for replay.
 type Header struct {
 	Version string
 	Build   Build
@@ -99,6 +129,7 @@ type Entry struct {
 	Data json.RawMessage
 }
 
+// Result captures the final state even for incomplete runs.
 type Result struct {
 	Complete                   bool
 	Started, Completed, Events int
@@ -109,6 +140,7 @@ type Result struct {
 	Quorum                     *QuorumResult `json:",omitempty"`
 }
 
+// Trace records an execution and the first failure, if any.
 type Trace struct {
 	Header  Header
 	Entries []Entry
@@ -177,8 +209,10 @@ func (j *journal) decide(kind string, at sim.Time, target any, generate func()) 
 	j.observe(kind, at, target)
 }
 
+// Run records a bounded campaign. After startup, failures return a diagnostic trace.
 func Run(config Config, build Build) (*Trace, error) { return execute(config, build, nil) }
 
+// Replay requires the original build and verifies each decision and the final result.
 func Replay(trace *Trace, build Build) (*Trace, error) {
 	if trace == nil || trace.Header.Version != Version || trace.Header.Build != build {
 		return nil, fmt.Errorf("replay divergence: incompatible simulator version or build")

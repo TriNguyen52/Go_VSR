@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"math"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
-// Client owns a stable endpoint and increase request numbers. The zero value
+// Client assigns increasing request numbers. Its zero value uses the default group.
 type Client struct {
 	membership vsr.Membership
 	number     uint64
@@ -19,9 +19,13 @@ type Client struct {
 	view       uint64
 }
 
+// New creates a client for the given group.
 func New(membership vsr.Membership) Client { return Client{membership: membership} }
 
-func (c *Client) Pending() bool         { return c.pending }
+// Pending reports whether a request is awaiting a reply.
+func (c *Client) Pending() bool { return c.pending }
+
+// Response returns the last accepted reply.
 func (c *Client) Response() vsr.Message { return c.response }
 
 // Start refuses to replace outstanding work, including work whose reply is lost.

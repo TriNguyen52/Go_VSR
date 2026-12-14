@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"math/big"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 type progress struct {

@@ -1,11 +1,12 @@
 package tests
 
 import (
-	"go-vsr/internal/checker"
-	"go-vsr/internal/kv"
-	"go-vsr/internal/vsr"
 	"strings"
 	"testing"
+
+	"github.com/TriNguyen52/Go_VSR/internal/checker"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func TestViewCheckerRejectsBadSelectionAndOmission(t *testing.T) {

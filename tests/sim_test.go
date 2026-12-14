@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"go-vsr/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
 )
 
 func demo() *sim.Runner {

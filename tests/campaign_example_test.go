@@ -3,7 +3,7 @@ package tests
 import (
 	"fmt"
 
-	"go-vsr/internal/campaign"
+	"github.com/TriNguyen52/Go_VSR/internal/campaign"
 )
 
 func Example_campaignRun() {

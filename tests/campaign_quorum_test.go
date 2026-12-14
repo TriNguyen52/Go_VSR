@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"go-vsr/internal/campaign"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/campaign"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func TestStallProbeAndReplay(t *testing.T) {
@@ -139,7 +139,7 @@ func checkPermanentLinks(t *testing.T, trace *campaign.Trace, quorum campaign.Qu
 
 func TestQuorumPrefixPendingAndRecoveryEligibility(t *testing.T) {
 	var pending, ineligible, blockedDelivery bool
-	for seed := uint64(1); seed <= 25 && !(pending && ineligible && blockedDelivery); seed++ {
+	for seed := uint64(1); seed <= 25 && (!pending || !ineligible || !blockedDelivery); seed++ {
 		config := campaign.Default(seed)
 		config.FaultUntil = 25
 		quorum := campaign.DefaultQuorum([]int{0, 1}, campaign.Isolated)
@@ -168,5 +168,41 @@ func TestQuorumPrefixPendingAndRecoveryEligibility(t *testing.T) {
 	}
 	if !pending || !ineligible || !blockedDelivery {
 		t.Fatalf("missing prefix coverage: pending=%t ineligible=%t blocked delivery=%t", pending, ineligible, blockedDelivery)
+	}
+}
+
+func TestDirectionalPartition(t *testing.T) {
+	for _, tc := range []struct {
+		fault              campaign.PermanentFault
+		incoming, outgoing bool
+	}{
+		{campaign.Stopped, true, true}, {campaign.Isolated, true, true}, {campaign.SendOnly, true, false}, {campaign.ReceiveOnly, false, true},
+	} {
+		t.Run(string(tc.fault), func(t *testing.T) {
+			config := campaign.Default(1)
+			config.FaultUntil = 0
+			q := campaign.DefaultQuorum([]int{0, 1}, tc.fault)
+			config.Quorum = &q
+			trace, err := campaign.Run(config, testBuild)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range trace.Entries {
+				if entry.Kind != "quorum" {
+					continue
+				}
+				var topology struct{ Blocked [][]bool }
+				if err := json.Unmarshal(entry.Data, &topology); err != nil {
+					t.Fatal(err)
+				}
+				for _, peer := range []int{0, 1, 3} {
+					if topology.Blocked[peer][2] != tc.incoming || topology.Blocked[2][peer] != tc.outgoing || topology.Blocked[2][2] {
+						t.Errorf("invalid links %v", topology.Blocked)
+					}
+				}
+				return
+			}
+			t.Fatal("missing quorum topology")
+		})
 	}
 }
