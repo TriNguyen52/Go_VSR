@@ -5,12 +5,13 @@ package vsr
 import (
 	"fmt"
 
-	"go-vsr/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
 )
 
 // Kind identifies a protocol message.
 type Kind string
 
+// Protocol inputs include network messages and local timer events.
 const (
 	Request          Kind = "REQUEST"
 	Prepare          Kind = "PREPARE"
@@ -69,6 +70,7 @@ type Counters struct{ View, Op, Commit, Applied uint64 }
 // Transition identifies a report that a command was committed or executed.
 type Transition string
 
+// Transitions describe log progress and changes of view.
 const (
 	Committed Transition = "committed"
 	Applied   Transition = "applied"
@@ -94,6 +96,7 @@ type Observation struct {
 // EffectKind identifies work returned by Step for the caller to handle.
 type EffectKind string
 
+// Effect kinds tell the adapter which action to take.
 const (
 	SendEffect    EffectKind = "send"
 	ObserveEffect EffectKind = "observe"
@@ -208,7 +211,6 @@ func (r *Replica) step(m Message) []Effect {
 		return nil
 	}
 	primary := r.membership.Primary(r.state.View)
-	var effects []Effect
 	switch m.Kind {
 	case FetchState, StateTransfer, TransferRetry:
 		return r.transfer(m)
@@ -220,54 +222,77 @@ func (r *Replica) step(m Message) []Effect {
 		}
 		return r.prepareAndArmRetry()
 	case Prepare:
-		if r.id == primary || m.From != primary || m.Op == 0 || m.Commit >= m.Op || m.RequestID == 0 {
-			return nil
-		}
-		if m.Op > r.state.Op+1 {
-			r.primaryActivity()
-			return r.fetch(m.Op, m.Commit)
-		}
-		if m.Op <= r.state.Op {
-			if !r.log[m.Op-1].matches(m.RequestID, m.Command) {
-				return nil
-			}
-		} else {
-			if m.RequestID <= lastRequestID(r.log) {
-				return nil
-			}
-			r.appendEntry(m.RequestID, m.Command)
-		}
-		r.advance(m.Commit, &effects)
-		r.primaryActivity()
-		effects = append(effects, r.send(Message{Kind: PrepareOK, To: primary, Op: m.Op}))
-		r.finishTransfer(&effects)
+		return r.handlePrepare(m, primary)
 	case PrepareOK:
-		if r.id != primary || !r.membership.Contains(m.From) || m.From == primary ||
-			m.Op != r.state.Op || m.Op <= r.state.Commit {
-			return nil
-		}
-		r.acks[m.From] = true
-		if 1+r.Acknowledgments() < r.membership.Quorum() {
-			return nil
-		}
-		r.advance(m.Op, &effects)
-		// Tell backups about the commit immediately instead of waiting
-		// for the next prepare or a periodic COMMIT.
-		effects = r.broadcast(effects, Message{Kind: Commit, Commit: r.state.Commit})
-		effects = append(effects, r.reply(r.membership.Client(), m.Op))
-		effects = append(effects, Effect{Kind: CancelEffect})
+		return r.handlePrepareOK(m, primary)
 	case Commit:
-		if r.id == primary || m.From != primary {
+		return r.handleCommit(m, primary)
+	}
+	return nil
+}
+
+func (r *Replica) handlePrepare(m Message, primary int) []Effect {
+	var effects []Effect
+
+	if r.id == primary || m.From != primary || m.Op == 0 || m.Commit >= m.Op || m.RequestID == 0 {
+		return nil
+	}
+	if m.Op > r.state.Op+1 {
+		r.primaryActivity()
+		return r.fetch(m.Op, m.Commit)
+	}
+	if m.Op <= r.state.Op {
+		if !r.log[m.Op-1].matches(m.RequestID, m.Command) {
 			return nil
 		}
-		if m.Commit > r.state.Op {
-			r.primaryActivity()
-			return r.fetch(m.Commit, m.Commit)
+	} else {
+		if m.RequestID <= lastRequestID(r.log) {
+			return nil
 		}
-		r.advance(m.Commit, &effects)
-		r.primaryActivity()
-		r.finishTransfer(&effects)
+		r.appendEntry(m.RequestID, m.Command)
 	}
+	r.advance(m.Commit, &effects)
+	r.primaryActivity()
+	effects = append(effects, r.send(Message{Kind: PrepareOK, To: primary, Op: m.Op}))
+	r.finishTransfer(&effects)
+
+	return effects
+}
+
+func (r *Replica) handlePrepareOK(m Message, primary int) []Effect {
+	var effects []Effect
+
+	if r.id != primary || !r.membership.Contains(m.From) || m.From == primary ||
+		m.Op != r.state.Op || m.Op <= r.state.Commit {
+		return nil
+	}
+	r.acks[m.From] = true
+	if 1+r.Acknowledgments() < r.membership.Quorum() {
+		return nil
+	}
+	r.advance(m.Op, &effects)
+	// Tell backups about the commit immediately instead of waiting
+	// for the next prepare or a periodic COMMIT.
+	effects = r.broadcast(effects, Message{Kind: Commit, Commit: r.state.Commit})
+	effects = append(effects, r.reply(r.membership.Client(), m.Op))
+	effects = append(effects, Effect{Kind: CancelEffect})
+
+	return effects
+}
+
+func (r *Replica) handleCommit(m Message, primary int) []Effect {
+	var effects []Effect
+
+	if r.id == primary || m.From != primary {
+		return nil
+	}
+	if m.Commit > r.state.Op {
+		r.primaryActivity()
+		return r.fetch(m.Commit, m.Commit)
+	}
+	r.advance(m.Commit, &effects)
+	r.primaryActivity()
+	r.finishTransfer(&effects)
 	return effects
 }
 

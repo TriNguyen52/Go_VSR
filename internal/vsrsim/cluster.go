@@ -7,13 +7,14 @@ import (
 	"slices"
 	"strconv"
 
-	"go-vsr/internal/checker"
-	"go-vsr/internal/client"
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/checker"
+	"github.com/TriNguyen52/Go_VSR/internal/client"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
+// Timer intervals are measured in virtual ticks.
 const (
 	ClockInterval sim.Time = 1
 	ReplicaRetry  sim.Time = 10
@@ -34,12 +35,15 @@ type Cluster struct {
 	input      []vsr.Message
 }
 
+// Endpoint maps a numeric participant ID to its simulator address.
 func Endpoint(id int) sim.Endpoint { return sim.Endpoint(strconv.Itoa(id)) }
 
+// New creates a three-replica cluster with the given delivery handler.
 func New(deliver func(int, sim.Event)) *Cluster {
 	return NewCluster(vsr.Membership{}, deliver)
 }
 
+// NewCluster registers all members and the client with the virtual runner.
 func NewCluster(membership vsr.Membership, deliver func(int, sim.Event)) *Cluster {
 	size, endpoints := membership.Size(), membership.Client()+1
 	c := &Cluster{
@@ -57,12 +61,14 @@ func NewCluster(membership vsr.Membership, deliver func(int, sim.Event)) *Cluste
 	return c
 }
 
+// StartClocks schedules an initial tick for each replica.
 func (c *Cluster) StartClocks() {
 	for id := range c.Replicas {
 		c.ArmClock(id)
 	}
 }
 
+// ArmClock schedules the next tick for replica id.
 func (c *Cluster) ArmClock(id int) {
 	c.clock[id] = c.Runner.Arm(Endpoint(id), "clock", ClockInterval)
 }

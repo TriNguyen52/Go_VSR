@@ -5,9 +5,9 @@ import (
 	"os"
 	"testing"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 // These demonstrations use the real protocol, client, and independent history
@@ -24,7 +24,7 @@ func TestNetworkLab(t *testing.T) {
 	t.Run("duplicates", func(t *testing.T) {
 		c := automaticCluster(t)
 		defer labTrace(t, c)
-		c.deliveries = func(m vsr.Message) []sim.Time { return []sim.Time{1, 2} }
+		c.deliveries = func(vsr.Message) []sim.Time { return []sim.Time{1, 2} }
 		labState(t, c, "SETUP: deliver every packet twice; predict application count")
 		c.start(t, commands[1])
 		labConverge(t, c, 1)

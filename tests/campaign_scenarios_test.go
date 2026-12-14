@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func mustMessage(t *testing.T, m vsr.Message) []byte {
@@ -79,7 +79,9 @@ func TestResearchFailureScenarios(t *testing.T) {
 				t.Fatal(err)
 			}
 			want, err := io.ReadAll(reader)
-			reader.Close()
+			if closeErr := reader.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"go-vsr/internal/checker"
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/checker"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 var commands = []kv.Command{{Op: kv.Put, Key: "x"}, {Op: kv.Add, Key: "x", Value: 1}, {Op: kv.Get, Key: "x"}}
@@ -287,8 +287,8 @@ func TestBackupCommitTransitions(t *testing.T) {
 	if got := b.Step(vsr.Message{Kind: vsr.Commit, From: 0, To: 1, Commit: 2}); len(got) != 0 {
 		t.Fatal(got)
 	}
-	copy := b.Log()
-	copy[0].Value = 999
+	snapshot := b.Log()
+	snapshot[0].Value = 999
 	if b.Log()[0].Value != 7 {
 		t.Fatal("mutable log escaped")
 	}

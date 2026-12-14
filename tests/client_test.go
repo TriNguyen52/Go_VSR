@@ -4,9 +4,9 @@ import (
 	"reflect"
 	"testing"
 
-	"go-vsr/internal/client"
-	"go-vsr/internal/kv"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/client"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func TestOutstandingIdentityAndReplyValidation(t *testing.T) {
@@ -76,7 +76,10 @@ func TestOutstandingIdentityAndReplyValidation(t *testing.T) {
 func TestReplyAndTimeoutBothOrders(t *testing.T) {
 	for _, timeoutFirst := range []bool{false, true} {
 		var c client.Client
-		out, _ := c.Start(kv.Command{Op: kv.Add, Value: 1})
+		out, err := c.Start(kv.Command{Op: kv.Add, Value: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
 		timer := out[1].Message
 		reply := vsr.Message{Kind: vsr.Reply, To: vsr.ClientEndpoint, RequestID: 1, Op: 1, Commit: 1, Result: kv.Result{Value: 1}}
 		if timeoutFirst {

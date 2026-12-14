@@ -1,0 +1,11 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - errorlint
+    - revive
+    - unconvert
+formatters:
+  enable:
+    - gofmt
+    - goimports

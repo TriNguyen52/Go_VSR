@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
-	"go-vsr/internal/vsrsim"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/vsrsim"
 )
 
 // Scripted faults live at the adapter boundary; all protocol work stays in Step.
@@ -21,7 +21,7 @@ type retryCluster struct {
 	drop       func(vsr.Message) bool
 	deliveries func(vsr.Message) []sim.Time // One delay per copy; nil drops the packet.
 	trace      strings.Builder
-	applies    [3]int
+	applies    []int
 	diagram    retryDiagram
 }
 
@@ -38,8 +38,12 @@ type retryTimer struct {
 }
 
 func newRetryCluster(t *testing.T, drop func(vsr.Message) bool) *retryCluster {
-	c := &retryCluster{drop: drop}
-	c.Cluster = vsrsim.New(func(id int, e sim.Event) { c.deliver(t, id, e) })
+	return newGroup(t, vsr.Membership{}, drop)
+}
+
+func newGroup(t *testing.T, m vsr.Membership, drop func(vsr.Message) bool) *retryCluster {
+	c := &retryCluster{drop: drop, applies: make([]int, m.Size())}
+	c.Cluster = vsrsim.NewCluster(m, func(id int, e sim.Event) { c.deliver(t, id, e) })
 	return c
 }
 
@@ -70,7 +74,7 @@ func (c *retryCluster) restart(t *testing.T, id int) {
 
 func (c *retryCluster) deliver(t *testing.T, id int, e sim.Event) {
 	t.Helper()
-	if id < vsr.ReplicaCount && c.Stopped[id] {
+	if id < len(c.Replicas) && c.Stopped[id] {
 		return
 	}
 	m, effects, err := c.Step(id, e, nil)
@@ -93,7 +97,7 @@ func (c *retryCluster) deliver(t *testing.T, id int, e sim.Event) {
 			}
 		}
 	}
-	if id == vsr.ClientEndpoint {
+	if id == len(c.Replicas) {
 		fmt.Fprintf(&c.trace, "t=%d %-10s client request=%d pending=%v value=%d\n", e.Time, m.Kind, m.RequestID, c.Client.Pending(), m.Result.Value)
 	} else {
 		s := c.Replicas[id].State()
@@ -150,7 +154,7 @@ func (c *retryCluster) start(t *testing.T, command kv.Command) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.effects(t, vsr.ClientEndpoint, effects)
+	c.effects(t, len(c.Replicas), effects)
 }
 
 func lossScenario(t *testing.T, kind vsr.Kind) *retryCluster {

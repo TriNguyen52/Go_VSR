@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"go-vsr/internal/campaign"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/campaign"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 var testBuild = campaign.Build{Revision: "test", Toolchain: "test", ExecutableSHA256: "test"}
@@ -125,7 +125,7 @@ func TestReplayRejectsDivergence(t *testing.T) {
 				}
 			}
 			_, err := campaign.Replay(trace, build)
-			if err == nil || !(strings.Contains(err.Error(), "divergence") || strings.Contains(err.Error(), "nonce")) {
+			if err == nil || (!strings.Contains(err.Error(), "divergence") && !strings.Contains(err.Error(), "nonce")) {
 				t.Fatal(err)
 			}
 		})
@@ -217,4 +217,26 @@ func TestSmallCampaign(t *testing.T) {
 		}
 	}
 	t.Logf("25 seeds x 20 operations drained; events=%d coverage=%v", events, coverage)
+}
+
+func TestConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		field  string
+		change func(*campaign.Config)
+	}{
+		{"operations", func(c *campaign.Config) { c.Operations = 100_001 }},
+		{"fault-until", func(c *campaign.Config) { c.FaultUntil = -1 }},
+		{"max-time", func(c *campaign.Config) { c.MaxTime = c.FaultUntil }},
+		{"max-events", func(c *campaign.Config) { c.MaxEvents = 0 }},
+		{"replica", func(c *campaign.Config) { c.Replicas = 2 }},
+		{"healthy", func(c *campaign.Config) { c.Quorum = &campaign.QuorumConfig{Healthy: []int{1, 1}} }},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			c := campaign.Default(1)
+			tc.change(&c)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("expected %s error, got %v", tc.field, err)
+			}
+		})
+	}
 }

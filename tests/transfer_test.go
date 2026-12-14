@@ -3,12 +3,13 @@ package tests
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func gapScenario(t *testing.T, lose vsr.Kind) *retryCluster {
@@ -277,5 +278,39 @@ func TestFetchValidation(t *testing.T) {
 	valid.To, valid.From = 2, 1
 	if out := b.Step(valid); len(out) != 0 {
 		t.Fatal("backup served primary-only transfer", out)
+	}
+}
+
+func BenchmarkStateTransfer(b *testing.B) {
+	for _, size := range []int{100, 10000} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			primary := vsr.New(0)
+			// Build real committed history before the timed sub-benchmarks.
+			for i := range size {
+				op := uint64(i + 1)
+				primary.Step(vsr.Message{Kind: vsr.Request, From: vsr.ClientEndpoint, To: 0, RequestID: op, Command: commands[1]})
+				primary.Step(vsr.Message{Kind: vsr.PrepareOK, From: 1, To: 0, Op: op})
+			}
+			for _, scenario := range []struct {
+				name    string
+				base    uint64
+				entries int
+			}{
+				{name: "full", entries: size},
+				{name: "one-missing", base: uint64(size - 2), entries: 2},
+			} {
+				b.Run(scenario.name, func(b *testing.B) {
+					fetch := vsr.Message{Kind: vsr.FetchState, From: 1, To: 0, TransferID: 1, TransferBase: scenario.base}
+					effects := primary.Step(fetch)
+					if len(effects) != 1 || effects[0].Message.Kind != vsr.StateTransfer || len(effects[0].Message.Entries) != scenario.entries {
+						b.Fatalf("expected a state transfer of %d entries", scenario.entries)
+					}
+					b.ReportAllocs()
+					for b.Loop() {
+						primary.Step(fetch)
+					}
+				})
+			}
+		})
 	}
 }

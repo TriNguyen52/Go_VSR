@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"slices"
 
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
+// PermanentFault specifies how a replica outside the healthy quorum is impaired.
 type PermanentFault string
 
+// Permanent faults apply to replicas outside the healthy quorum.
 const (
 	Stopped     PermanentFault = "stopped"
 	Isolated    PermanentFault = "isolated"
@@ -24,6 +26,7 @@ const (
 // ErrQuorumUnavailable means the requested case could not start after its fault prefix.
 var ErrQuorumUnavailable = errors.New("quorum case ineligible")
 
+// QuorumConfig defines the healthy members and their progress deadlines.
 type QuorumConfig struct {
 	Healthy                             []int
 	Fault                               PermanentFault
@@ -31,6 +34,7 @@ type QuorumConfig struct {
 	Probe                               bool `json:",omitempty"`
 }
 
+// DefaultQuorum sets observation, request and catch-up deadlines in ticks.
 func DefaultQuorum(healthy []int, fault PermanentFault) QuorumConfig {
 	return QuorumConfig{Healthy: healthy, Fault: fault, Observe: 500, RequestLimit: 200, CatchUpLimit: 200}
 }
@@ -96,6 +100,7 @@ func (q QuorumConfig) validate(config Config, membership vsr.Membership) error {
 	return nil
 }
 
+// QuorumResult records eligibility and progress after the fault prefix.
 type QuorumResult struct {
 	Attempted, Eligible                        bool
 	Transition, ObservationEnd                 sim.Time
@@ -109,33 +114,33 @@ func (h *host) freezeQuorum() {
 	config := h.config.Quorum
 	q := h.quorum
 	q.Attempted = true
-	q.Transition = h.Runner.Now()
+	q.Transition = h.cluster.Runner.Now()
 	q.ObservationEnd = q.Transition + config.Observe
-	q.StartedAtTransition = h.started
-	q.CompletedAtTransition = h.completed
-	q.ViewsAtTransition = make([]uint64, len(h.Replicas))
+	q.StartedAtTransition = h.progress.started
+	q.CompletedAtTransition = h.progress.completed
+	q.ViewsAtTransition = make([]uint64, len(h.cluster.Replicas))
 	var outside []int
-	for id, replica := range h.Replicas {
+	for id, replica := range h.cluster.Replicas {
 		q.ViewsAtTransition[id] = replica.State().View
 		if slices.Contains(config.Healthy, id) {
-			if h.Stopped[id] || replica.Recovering() {
+			if h.cluster.Stopped[id] || replica.Recovering() {
 				h.err = fmt.Errorf("%w: healthy replica %d is stopped or recovering", ErrQuorumUnavailable, id)
 				return
 			}
 		} else {
-			if h.Stopped[id] && config.Fault != Stopped {
+			if h.cluster.Stopped[id] && config.Fault != Stopped {
 				h.err = fmt.Errorf("%w: replica %d is already stopped and cannot exercise %s", ErrQuorumUnavailable, id, config.Fault)
 				return
 			}
 			outside = append(outside, id)
 		}
 	}
-	h.clearLinks()
+	h.network.clearLinks()
 	for _, id := range outside {
-		if config.Fault == Stopped && !h.Stopped[id] {
+		if config.Fault == Stopped && !h.cluster.Stopped[id] {
 			h.stop(id)
 		}
-		h.blockReplica(id, config.Fault != ReceiveOnly && config.Fault != noFault, config.Fault != SendOnly && config.Fault != noFault)
+		h.network.blockReplica(id, config.Fault.blockedLinks())
 	}
 	q.Eligible = true
 	h.j.observe("quorum", q.Transition, struct {
@@ -145,20 +150,20 @@ func (h *host) freezeQuorum() {
 		Stopped          []bool
 		ObservationEnd   sim.Time
 		Views            []uint64
-	}{config.Healthy, outside, config.Fault, h.blocked, h.Stopped, q.ObservationEnd, q.ViewsAtTransition})
+	}{config.Healthy, outside, config.Fault, h.network.blocked, h.cluster.Stopped, q.ObservationEnd, q.ViewsAtTransition})
 }
 
 func (h *host) quorumWait() sim.Time {
-	return h.Runner.Now() - max(h.requestStarted, h.quorum.Transition)
+	return h.cluster.Runner.Now() - max(h.progress.requestStarted, h.quorum.Transition)
 }
 
 func (h *host) quorumCanStart() bool {
-	now := h.Runner.Now()
+	now := h.cluster.Runner.Now()
 	if h.config.Quorum.Probe && now < probeRequestTime {
 		return false
 	}
 	if !h.quorum.Eligible {
-		return now < h.config.FaultUntil && h.started < h.config.Operations
+		return now < h.config.FaultUntil && h.progress.started < h.config.Operations
 	}
 	return now < h.quorum.ObservationEnd
 }
@@ -169,8 +174,8 @@ func (h *host) recordQuorumReply() {
 		return
 	}
 	q.LongestWait = max(q.LongestWait, h.quorumWait())
-	if h.completed == q.StartedAtTransition+1 {
-		q.FirstFreshReply = h.Runner.Now()
+	if h.progress.completed == q.StartedAtTransition+1 {
+		q.FirstFreshReply = h.cluster.Runner.Now()
 	}
 }
 
@@ -179,9 +184,9 @@ func (h *host) quorumResult() *QuorumResult {
 	if q == nil || !q.Eligible {
 		return q
 	}
-	q.FreshCompleted = max(0, h.completed-q.StartedAtTransition)
-	if h.Client.Pending() {
-		q.PendingRequest = h.started
+	q.FreshCompleted = max(0, h.progress.completed-q.StartedAtTransition)
+	if h.cluster.Client.Pending() {
+		q.PendingRequest = h.progress.started
 		q.LongestWait = max(q.LongestWait, h.quorumWait())
 	}
 	return q
@@ -194,9 +199,9 @@ func (h *host) checkQuorumProgress() bool {
 		return false
 	}
 	config := h.config.Quorum
-	now := h.Runner.Now()
-	if h.Client.Pending() && h.quorumWait() >= config.RequestLimit {
-		h.err = fmt.Errorf("liveness deadline: request=%d pending=%d limit=%d starting-views=%v", h.started, h.quorumWait(), config.RequestLimit, q.ViewsAtTransition)
+	now := h.cluster.Runner.Now()
+	if h.cluster.Client.Pending() && h.quorumWait() >= config.RequestLimit {
+		h.err = fmt.Errorf("liveness deadline: request=%d pending=%d limit=%d starting-views=%v", h.progress.started, h.quorumWait(), config.RequestLimit, q.ViewsAtTransition)
 		return false
 	}
 	if now < q.ObservationEnd {
@@ -205,18 +210,18 @@ func (h *host) checkQuorumProgress() bool {
 	applied := make([]uint64, len(config.Healthy))
 	caughtUp := true
 	for index, id := range config.Healthy {
-		applied[index] = h.Replicas[id].State().Applied
-		caughtUp = caughtUp && applied[index] >= uint64(h.completed)
+		applied[index] = h.cluster.Replicas[id].State().Applied
+		caughtUp = caughtUp && applied[index] >= uint64(h.progress.completed)
 	}
-	if !h.Client.Pending() && caughtUp {
-		if h.completed > q.StartedAtTransition {
+	if !h.cluster.Client.Pending() && caughtUp {
+		if h.progress.completed > q.StartedAtTransition {
 			return true
 		}
 		h.err = fmt.Errorf("liveness window ended without completing a fresh request")
 		return false
 	}
 	if now-q.ObservationEnd >= config.CatchUpLimit {
-		h.err = fmt.Errorf("catch-up deadline: completed=%d applied=%v pending=%t", h.completed, applied, h.Client.Pending())
+		h.err = fmt.Errorf("catch-up deadline: completed=%d applied=%v pending=%t", h.progress.completed, applied, h.cluster.Client.Pending())
 	}
 	return false
 }

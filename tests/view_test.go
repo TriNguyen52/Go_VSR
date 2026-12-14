@@ -2,12 +2,14 @@ package tests
 
 import (
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 
-	"go-vsr/internal/kv"
-	"go-vsr/internal/sim"
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/kv"
+	"github.com/TriNguyen52/Go_VSR/internal/sim"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func viewScenario(t *testing.T, lose vsr.Kind, committed bool) *retryCluster {
@@ -233,6 +235,60 @@ func TestViewMessageOwnership(t *testing.T) {
 	for _, e := range retry {
 		if e.Message.Kind == vsr.DoViewChange && e.Message.Entries[0].Command != commands[1] {
 			t.Fatal("outgoing report aliases frozen retry")
+		}
+	}
+}
+
+func TestSelectHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		view, op uint64
+		winner   int
+	}{
+		{"newer shorter history", 3, 4, 1},
+		{"older longer history", 1, 9, 0},
+		{"same view longer", 2, 6, 1},
+		{"stable tie", 2, 5, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := vsr.New(2)
+			r.Step(vsr.Message{Kind: vsr.Suspect, From: 2, To: 2, View: 5})
+			report := func(from int, view, op, commit uint64) vsr.Message {
+				entries := make([]vsr.LogEntry, op)
+				for i := range entries {
+					entries[i] = vsr.LogEntry{RequestID: uint64(i + 1), Command: commands[1]}
+				}
+				return vsr.Message{Kind: vsr.DoViewChange, From: from, To: 2, View: 5, LastNormalView: view, Op: op, Commit: commit, Entries: entries}
+			}
+			r.Step(report(0, 2, 5, 4))
+			second := report(1, tc.view, tc.op, 2)
+			second.Entries[len(second.Entries)-1].Command = kv.Command{Op: kv.Get, Key: "x"}
+			out := r.Step(second)
+			for _, effect := range out {
+				o := effect.Observation
+				if o.Kind != vsr.Selected {
+					continue
+				}
+				if o.State.Commit != 4 || !slices.Equal(o.Entries, o.Reports[tc.winner].Entries) {
+					t.Fatalf("unexpected selection %+v", o)
+				}
+				return
+			}
+			t.Fatal("missing selection")
+		})
+	}
+}
+
+func TestMembershipLimits(t *testing.T) {
+	for _, n := range []int{-1, 0, 1, 2, 4, math.MaxInt} {
+		if _, err := vsr.NewMembership(n); err == nil {
+			t.Errorf("accepted size %d", n)
+		}
+	}
+	for _, n := range []int{3, 5, 7} {
+		m, err := vsr.NewMembership(n)
+		if err != nil || m.Quorum() != n/2+1 || m.Contains(-1) || m.Contains(n) || m.Primary(uint64(n)) != 0 {
+			t.Errorf("invalid membership for %d: %v", n, err)
 		}
 	}
 }

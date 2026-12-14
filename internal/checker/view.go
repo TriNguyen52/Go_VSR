@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"reflect"
 
-	"go-vsr/internal/vsr"
+	"github.com/TriNguyen52/Go_VSR/internal/vsr"
 )
 
 func (c *Checker) view(o vsr.Observation) error {

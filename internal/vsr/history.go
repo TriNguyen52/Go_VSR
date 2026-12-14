@@ -1,6 +1,6 @@
 package vsr
 
-import "go-vsr/internal/kv"
+import "github.com/TriNguyen52/Go_VSR/internal/kv"
 
 func (e entry) matches(requestID uint64, command kv.Command) bool {
 	return e.requestID == requestID && e.command == command

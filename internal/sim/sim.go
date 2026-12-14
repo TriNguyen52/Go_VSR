@@ -20,6 +20,7 @@ type Endpoint string
 // Kind identifies whether an event is a message or a timer firing.
 type Kind string
 
+// Events represent network deliveries and local timer expirations.
 const (
 	Message Kind = "message"
 	Timeout Kind = "timeout"
